@@ -58,8 +58,8 @@ test('a tilt detour renders as a tilt pan, a level one as a yaw pan; a blend has
   assert.equal(chunk(plan({ yaw: 20, pitch: 0 })).yawOnly, true);
   assert.equal(chunk(plan({ yaw: 0, pitch: 10 })).yawOnly, false);
   assert.deepEqual(chunk(plan({ yaw: 0, pitch: 10 })).panDetour, { yaw: 0, pitch: 10 });
-  const blend = planSegments([{ t: 0, camera: 1 }, { t: 12, camera: 2, panSpeed: 15, panKind: 'blend', panDetour: { yaw: 5, pitch: 5 } }], [0, 60], [0, 0], 14, false, null, null, { projections: ['flat', 'fisheye'] }).find((s) => s.type === 'pan');
-  assert.ok(blend.blend && !('panDetour' in blend));
+  const blend = planSegments([{ t: 0, camera: 1 }, { t: 12, camera: 2, panSpeed: 15, panKind: 'blend', panDetour: { yaw: 5, pitch: 5 } }], [0, 60], [0, 0], 14);
+  assert.ok(blend.every((s) => s.type === 'hold' && !('panDetour' in s)));
 });
 
 test('rendered: the middle of the pan looks where the detour says, and the ends are the cameras', { timeout: 120000 }, async () => {

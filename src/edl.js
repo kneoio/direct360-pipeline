@@ -22,10 +22,10 @@
  * on the way (`panDetour`, see DETOUR_CURVE).
  *
  * Between two cameras of a different picture (projection, pannini zoom or shape) a plain pan is a cut, see below. An
- * entry with panSpeed may then ask for a transition instead (`panKind`): `blend` turns on the same path as a pan while
- * the old picture fades into the new one (any pair), and `planet` (flat to little planet or back) moves in the planet
- * projection, tilting and widening, with only a short fade at the flat end. `transitionKinds` says which a switch
- * allows.
+ * entry with panSpeed may then ask for a transition instead: `planet` (`panKind`, flat to little planet or back) moves in
+ * the planet projection, tilting and widening, with only a short fade at the flat end. Any pair, alike or not, may ask
+ * for `blend`: neither camera turns, the old one's picture fades into the new one's while both play (CROSSFADE_DEG).
+ * `transitionKinds` says which a switch allows.
  *
  * A switch right after a skip joins two moments of the footage, so nothing can turn from one to the other: a pan or a
  * planet there is a cut, and `blend` (with panSpeed, any two pictures) is a crossfade of the two shots (CROSSFADE_DEG).
@@ -305,11 +305,11 @@ export function fixedZoom(pic) {
 }
 
 /**
- * How a switch from pose `a` to pose `b` (each {projection, fov, bulge}) can move: ['pan'] between the same picture,
- * else the transitions: 'blend' always, 'planet' too between a flat camera and a little planet.
+ * How a switch from pose `a` to pose `b` (each {projection, fov, bulge}) can move: 'blend' (a fade) always, 'pan' between
+ * the same picture, 'planet' between a flat camera and a little planet.
  */
 export function transitionKinds(a, b) {
-  if (samePicture(a, b)) return ['pan'];
+  if (samePicture(a, b)) return ['pan', 'blend'];
   const pair = [projectionOf(a.projection), projectionOf(b.projection)].sort().join('-');
   return pair === 'flat-planet' ? ['blend', 'planet'] : ['blend'];
 }
@@ -786,7 +786,7 @@ function aimDistance(yawA, pitchA, yawB, pitchB, rollA = 0, rollB = 0, fovA = FO
   return Math.hypot(Math.abs(panYawDelta(yawA, yawB, direction)), pitchB - pitchA, angularDistance(rollA, rollB), fovB - fovA);
 }
 
-/** A crossfade lasts this many degrees over its entry's panSpeed: 2 s at 15 degrees a second, half of it each side of the join. */
+/** A fade lasts this many degrees over its entry's panSpeed: 2 s at 15 degrees a second, up to its cut (right after a skip half of it each side of the join). */
 export const CROSSFADE_DEG = 30;
 
 /**
@@ -809,6 +809,7 @@ export function skipBefore(t, ranges) {
  * the first the old camera plays and the new shot's first frame fades in over it, in the second the new camera plays and
  * the old shot's last frame fades out, so the output keeps its length and its sound, and nothing skipped is shown. Each
  * half takes at most what its side has: the old shot back to its own start, half of the new one.
+ * Any other `blend` is one hold of the old camera up to the cut, with a `fade` (side 'over') of the new one over it.
  */
 export function planSegments(edl, cameras, pitches, duration, flat = false, rolls = null, fovs = null, { withCameras = false, projections = null, bulges = null, ranges = null } = {}) {
   if (flat) {
@@ -846,22 +847,33 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     // v360's output cannot change while it runs, and pannini has no runtime zoom: those moves are cuts, unless the
     // entry asks for a transition this pair allows. The warp of a bowed frame is fixed too.
     const skip = entry ? skipBefore(entry.t, ranges) : null;
-    if (skip?.before && skip.after && entry.panSpeed > 0 && sanitizePanKind(entry.panKind) === 'blend') {
+    const fades = entry?.panSpeed > 0 && sanitizePanKind(entry.panKind) === 'blend';
+    const hold = (start, end, pose, fade = null) => {
+      if (end <= start) return;
+      segments.push({
+        type: 'hold', start, dur: end - start, end, yaw: pose.yaw, pitch: pose.pitch, roll: pose.roll, fov: pose.fov, projection: pose.projection,
+        ...(hasBulge(pose.bulge) ? { bulge: pose.bulge } : {}),
+        ...(withCameras ? { camera: pose.index + 1 } : {}),
+        ...(fade ? { fade } : {}),
+      });
+    };
+    const view = ({ yaw, pitch, roll, fov, projection, bulge }) => ({ yaw, pitch, roll, fov, projection, bulge: hasBulge(bulge) ? bulge : null });
+    if (fades && !skip) {
+      const dur = Math.min(CROSSFADE_DEG / entry.panSpeed, nextT - cursor);
+      if (dur > SAME) {
+        hold(cursor, nextT - dur, cur);
+        hold(nextT - dur, nextT, cur, { side: 'over', view: view(to) });
+        cursor = nextT;
+        cur = to;
+        continue;
+      }
+    }
+    if (fades && skip?.before && skip.after) {
       const join = skip.before.end;
       const resume = skip.after.start;
       const next = Math.min(edl[i + 1]?.t ?? duration, skip.after.end, duration);
       const half = Math.min(CROSSFADE_DEG / entry.panSpeed / 2, join - Math.max(cursor, skip.before.start), (next - resume) / 2);
       if (half > SAME) {
-        const hold = (start, end, pose, fade = null) => {
-          if (end <= start) return;
-          segments.push({
-            type: 'hold', start, dur: end - start, end, yaw: pose.yaw, pitch: pose.pitch, roll: pose.roll, fov: pose.fov, projection: pose.projection,
-            ...(hasBulge(pose.bulge) ? { bulge: pose.bulge } : {}),
-            ...(withCameras ? { camera: pose.index + 1 } : {}),
-            ...(fade ? { fade } : {}),
-          });
-        };
-        const view = ({ yaw, pitch, roll, fov, projection, bulge }) => ({ yaw, pitch, roll, fov, projection, bulge: hasBulge(bulge) ? bulge : null });
         hold(cursor, join - half, cur);
         hold(join - half, join, cur, { side: 'out', at: resume, view: view(to) });
         hold(join, resume, cur);
@@ -1063,7 +1075,7 @@ export function planChunks(segments, { totalFrames, fps, chunkSeconds, ranges = 
             && Math.abs((seg.toFov ?? FOV_DEFAULT) - (seg.fromFov ?? FOV_DEFAULT)) <= SAME),
           flat: Boolean(seg.flat),
           // A crossfade's other shot is one frame of it: the first after the skip, or the last before it.
-          ...(seg.fade ? { fade: { ...seg.fade, frame: Math.max(0, Math.min(totalFrames, Math.round(seg.fade.at * fps)) - (seg.fade.side === 'in' ? 1 : 0)) } } : {}),
+          ...(seg.fade?.side === 'over' ? { fade: seg.fade } : seg.fade ? { fade: { ...seg.fade, frame: Math.max(0, Math.min(totalFrames, Math.round(seg.fade.at * fps)) - (seg.fade.side === 'in' ? 1 : 0)) } } : {}),
           projection: seg.projection,
           ...(seg.bulge ? { bulge: seg.bulge } : {}),
           segIndex,
@@ -1149,6 +1161,8 @@ function rebuildsPerFrame(chunk) {
 export function chunkCost(chunk, { width = 0, height = 0 } = {}) {
   const frames = Number(chunk?.frames) || 0;
   const pixels = (Number(width) || 0) * (Number(height) || 0);
+  // Two cameras are drawn.
+  if (chunk?.fade?.side === 'over') return 2 * frames;
   const pitchPan = chunk?.type === 'pan' && !chunk.yawOnly;
   if (!pitchPan) return frames;
   const rebuilds = rebuildsPerFrame(chunk);
@@ -1267,10 +1281,12 @@ function holdInputs(src, chain, { start, width, height, threads, watermark, over
   let graph = `[0:v]${withOverlay(chain, overlay)}`;
   if (fade) {
     const sec = den / num;
-    // One fade over the whole crossfade: the first half of it here, or the second, at the middle of each frame.
+    // One fade over the whole crossfade: the first half of it here, or the second, at the middle of each frame; a fade
+    // `over` is all here, and its other camera plays.
     const at = fade.index0 + (fade.side === 'in' ? fade.total : 0) + 0.5;
-    const still = `[${watermark ? 2 : 1}:v]loop=loop=-1:size=1:start=0,settb=1/90000,setpts=(N+${at})*${sec.toFixed(10)}/TB,format=yuva420p,`
-      + `fade=t=${fade.side === 'in' ? 'out' : 'in'}:st=0:d=${(2 * fade.total * sec).toFixed(8)}:alpha=1,setpts=PTS-STARTPTS[still]`;
+    const over = fade.side === 'over';
+    const still = `[${watermark ? 2 : 1}:v]${over ? '' : 'loop=loop=-1:size=1:start=0,'}settb=1/90000,setpts=(N+${at})*${sec.toFixed(10)}/TB,format=yuva420p,`
+      + `fade=t=${fade.side === 'in' ? 'out' : 'in'}:st=0:d=${((over ? 1 : 2) * fade.total * sec).toFixed(8)}:alpha=1,setpts=PTS-STARTPTS[still]`;
     graph = `${still};[0:v]${chain}[live];${withOverlay('[live][still]overlay=0:0:format=yuv420,setpts=PTS-STARTPTS', overlay)}`;
   }
   return [...args, '-filter_complex_threads', String(threads), '-filter_complex', watermark ? watermarkOverlay(width, height, `${graph}[base];[base]`) : graph];
@@ -1880,7 +1896,23 @@ export async function renderFromEdl(src, out, edl, {
         : null,
       ff,
     };
-    if (seg.fade) {
+    if (seg.fade?.side === 'over') {
+      const other = seg.fade.view;
+      const corr = stabilization?.corrections;
+      const clip = path.join(tmp, `over-${i}.mp4`);
+      const through = {
+        ...shared, ...projectedFieldOfView(width, height, other.fov, other.projection, other.bulge), projection: other.projection, fov: other.fov, bulge: other.bulge,
+        preset: 'ultrafast', crf: 0, watermark: false, overlay: null,
+      };
+      if (corr) {
+        await renderStabilized(src, clip, {
+          ...through, tmp, chunkIndex: `over-${i}`, rotStep: stabilization.rotStep || 1,
+          angles: viewAngles(Array.from({ length: seg.frames }, (_, n) => corr[Math.min(corr.length - 1, seg.seekFrame + n)]), () => other),
+        });
+      } else await renderHold(src, clip, { ...through, yaw: other.yaw, pitch: other.pitch, roll: other.roll });
+      disk.note();
+      shared.fade = { file: clip, side: 'over', index0: seg.index0, total: seg.panFrames };
+    } else if (seg.fade) {
       const { view: other, frame, side } = seg.fade;
       const corr = stabilization?.corrections;
       const aim = corr ? viewAngles([corr[Math.min(corr.length - 1, frame)]], other)[0] : other;
