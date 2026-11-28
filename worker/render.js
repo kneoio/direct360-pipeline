@@ -1118,7 +1118,7 @@ export function workerInfo(env = process.env) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const { version, commit } = workerVersion(root);
   buildInfo = { version, commit, ...placeOf(env) };
-  log(`pipeline ${commit || 'commit unknown (no manifest.json)'}, worker version ${version}, datacenter ${buildInfo.dc || 'unknown'}, endpoint ${buildInfo.endpoint || 'unknown'}, cache volume ${buildInfo.volume ? 'mounted' : 'not mounted'}`);
+  log(`pipeline ${commit || 'commit unknown (no manifest.json)'}, datacenter ${buildInfo.dc || 'unknown'}, endpoint ${buildInfo.endpoint || 'unknown'}, cache volume ${buildInfo.volume ? 'mounted' : 'not mounted'}`);
   return buildInfo;
 }
 

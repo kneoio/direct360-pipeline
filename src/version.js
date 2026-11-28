@@ -1,7 +1,9 @@
 /**
- * Build identity for logs and stats. The worker version is a hash of the
- * files the worker runs; the app version is the build's git sha, or a hash
- * of the server's own sources when none was set.
+ * Build identity.
+ *  - pipelineCommit: THE pipeline version, the commit it was built from (manifest.json). The RunPod worker and the
+ *    Helper Agent log it at the start of every job; the server logs the commit its package.json pins. Compare those.
+ *  - workerVersion: that commit plus a hash of the worker's files, for the server's footage stats.
+ *  - appVersion: the server's own build (its git sha, or a hash of its sources).
  */
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
