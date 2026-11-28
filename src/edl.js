@@ -17,8 +17,9 @@
  * the near one. The actual time a pan takes is angularDistance / panSpeed,
  * computed per pair of cameras in `planSegments`. An entry with panSpeed may
  * also say how the pan's speed changes over its length (`panCurve`, see
- * DEFAULT_PAN_CURVE) and which way round the yaw turns (`panDirection`: left
- * or right; the short way when absent).
+ * DEFAULT_PAN_CURVE), which way round the yaw turns (`panDirection`: left
+ * or right; the short way when absent) and how far it looks aside of its path
+ * on the way (`panDetour`, see DETOUR_CURVE).
  *
  * Between two cameras of a different picture (projection, pannini zoom or shape) a plain pan is a cut, see below. An
  * entry with panSpeed may then ask for a transition instead (`panKind`): `blend` turns on the same path as a pan while
@@ -192,6 +193,12 @@ export function panCurveMean(curve) {
 
 /** `raw` as a usable curve (numbers kept, a handle's slope held to ±PAN_SLOPE_MAX), or null when it is not one: 2 to 12 points in order from 0 to 1, levels 0..100, mean level at least 5. */
 export function sanitizePanCurve(raw) {
+  const curve = curvePoints(raw);
+  return curve && panCurveMean(curve) >= PAN_CURVE_MIN_MEAN ? curve : null;
+}
+
+/** `raw` as a curve's points (see sanitizePanCurve, whatever its mean), or null. */
+function curvePoints(raw) {
   if (!Array.isArray(raw) || raw.length < PAN_CURVE_POINTS[0] || raw.length > PAN_CURVE_POINTS[1]) return null;
   const curve = raw.map((point) => {
     const slope = Number(point?.slope);
@@ -204,8 +211,68 @@ export function sanitizePanCurve(raw) {
   if (!curve.every((point) => Number.isFinite(point.at) && Number.isFinite(point.level) && point.level >= 0 && point.level <= 100)) return null;
   if (curve[0].at !== 0 || curve.at(-1).at !== 1) return null;
   if (curve.some((point, i) => i > 0 && point.at < curve[i - 1].at)) return null;
-  if (panCurveMean(curve) < PAN_CURVE_MIN_MEAN) return null;
   return curve;
+}
+
+/**
+ * A pan's detour (`panDetour`: {yaw, pitch, curve?}, degrees): the pan looks that much aside of its path, as much as
+ * `curve` says along the pan's length (levels 0..100, 0 at both ends, so the pan still starts and ends exactly on its
+ * cameras). The default leaves and comes back softly, furthest in the middle.
+ */
+export const DETOUR_CURVE = [{ at: 0, level: 0, slope: 0 }, { at: 0.5, level: 100, slope: 0 }, { at: 1, level: 0, slope: 0 }];
+/** The most a pan with a detour may turn, degrees a second (or the pan's own fastest, if that is more). */
+export const DETOUR_SPEED = 60;
+const DETOUR_STEPS = 128;
+
+/** `raw` as a detour, or null when it is none (no offset, or not numbers). A curve that does not end on 0 is dropped. */
+export function sanitizePanDetour(raw) {
+  const yaw = Number(raw?.yaw);
+  const pitch = Number(raw?.pitch);
+  if (!Number.isFinite(yaw) || !Number.isFinite(pitch) || (!yaw && !pitch)) return null;
+  const curve = curvePoints(raw.curve);
+  const usable = curve && curve[0].level === 0 && curve.at(-1).level === 0;
+  return {
+    yaw: Math.min(180, Math.max(-180, yaw)),
+    pitch: Math.min(90, Math.max(-90, pitch)),
+    ...(usable ? { curve } : {}),
+  };
+}
+
+/** How much of a detour shows at `x` (0..1) of the pan's length, 0..1. */
+export function detourWeight(detour, x) {
+  const { xs, levels } = curveTable(detour.curve ?? DETOUR_CURVE);
+  if (x <= 0) return levels[0] / 100;
+  if (x >= 1) return levels.at(-1) / 100;
+  let j = 1;
+  while (j < xs.length - 1 && xs[j] <= x) j++;
+  const width = xs[j] - xs[j - 1];
+  return (width > 0 ? levels[j - 1] + ((levels[j] - levels[j - 1]) * (x - xs[j - 1])) / width : levels[j]) / 100;
+}
+
+/**
+ * `detour` as a pan `dur` seconds long turning `yaw` and `pitch` degrees on the speed curve `panCurve` can do it: made
+ * smaller, all along, where the pan would turn faster than DETOUR_SPEED (or its own fastest). The web editor's fitDetour.
+ */
+export function fitDetour(detour, { yaw, pitch, dur, panCurve = null }) {
+  if (!detour || !(dur > 0)) return null;
+  const h = dur / DETOUR_STEPS;
+  const steps = Array.from({ length: DETOUR_STEPS }, (_, i) => {
+    const a = i / DETOUR_STEPS;
+    const b = (i + 1) / DETOUR_STEPS;
+    const p = (panProgress(panCurve, b) - panProgress(panCurve, a)) / h;
+    const w = (detourWeight(detour, b) - detourWeight(detour, a)) / h;
+    return { vx: yaw * p, vy: pitch * p, dx: detour.yaw * w, dy: detour.pitch * w };
+  });
+  const limit = Math.max(DETOUR_SPEED, ...steps.map((s) => Math.hypot(s.vx, s.vy)));
+  let k = 1;
+  for (const { vx, vy, dx, dy } of steps) {
+    const dd = dx * dx + dy * dy;
+    if (dd < 1e-12) continue;
+    const vd = vx * dx + vy * dy;
+    k = Math.min(k, (-vd + Math.sqrt(Math.max(0, vd * vd + dd * (limit * limit - vx * vx - vy * vy)))) / dd);
+  }
+  k = Math.max(0, k);
+  return { ...detour, yaw: detour.yaw * k, pitch: detour.pitch * k };
 }
 
 /** 'left' or 'right' as given, else null (the short way). */
@@ -671,6 +738,8 @@ export function sanitizeEdl(edl, cameraCount) {
       if (curve) entry.panCurve = curve;
       const direction = sanitizePanDirection(raw?.panDirection);
       if (direction) entry.panDirection = direction;
+      const detour = sanitizePanDetour(raw?.panDetour);
+      if (detour) entry.panDetour = detour;
       const kind = sanitizePanKind(raw?.panKind);
       if (kind) entry.panKind = kind;
     }
@@ -820,6 +889,10 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     const room = Math.max(0, nextT - cursor);
     const pan = Math.min(desiredPan, room);
     const holdEnd = pan > 0 ? nextT - pan : nextT;
+    // A detour is a plain pan's: a transition's path is its own.
+    const panDetour = pan > 0 && !kind
+      ? fitDetour(sanitizePanDetour(entry.panDetour), { yaw: panYawDelta(cur.yaw, to.yaw, panDirection), pitch: to.pitch - cur.pitch, dur: pan, panCurve })
+      : null;
     if (holdEnd > cursor) {
       segments.push({
         type: 'hold', start: cursor, dur: holdEnd - cursor, yaw: cur.yaw, pitch: cur.pitch, roll: cur.roll, fov: cur.fov, projection: cur.projection,
@@ -835,6 +908,7 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
         ...(hasBulge(cur.bulge) ? { bulge: cur.bulge } : {}),
         ...(panCurve ? { panCurve } : {}),
         ...(panDirection ? { panDirection } : {}),
+        ...(panDetour ? { panDetour } : {}),
         ...(kind ? { blend: kind, toProjection: to.projection, ...(hasBulge(to.bulge) ? { toBulge: to.bulge } : {}) } : {}),
         // The pan the speed asked for did not fit before the cut: it is this long instead.
         ...(desiredPan > room + 1e-9 ? { capped: true, desiredSec: desiredPan } : {}),
@@ -892,13 +966,15 @@ export function chunkMinSeconds(clipDuration, cores, env = process.env) {
  * Yaw, pitch, roll and fov on the same ease the per-frame pan uses.
  * `unwrapped` does not fold at ±180. Roll takes the short way round like yaw.
  * `extra` carries the other two channels: {fromRoll, toRoll, fromFov, toFov};
- * left out they stay at 0° and the default fov.
+ * left out they stay at 0° and the default fov. Its `detour` (fitDetour's) takes yaw and pitch aside on the way.
  */
 export function panPose(fromYaw, toYaw, fromPitch, toPitch, index, panFrames, extra = {}) {
   const denom = Math.max(1, panFrames - 1);
-  const p = panFrames <= 1 ? 0 : panProgress(extra.curve, index / denom);
+  const x = panFrames <= 1 ? 0 : index / denom;
+  const p = panProgress(extra.curve, x);
+  const aside = extra.detour ? detourWeight(extra.detour, x) : 0;
   const delta = panYawDelta(fromYaw, toYaw, extra.direction);
-  const unwrapped = fromYaw + delta * p;
+  const unwrapped = fromYaw + delta * p + (aside ? extra.detour.yaw * aside : 0);
   const pitch0 = fromPitch ?? 0;
   const pitch1 = toPitch ?? pitch0;
   const roll0 = extra.fromRoll ?? 0;
@@ -909,14 +985,14 @@ export function panPose(fromYaw, toYaw, fromPitch, toPitch, index, panFrames, ex
     p,
     unwrapped,
     yaw: normalizeAngle(unwrapped),
-    pitch: pitch0 + (pitch1 - pitch0) * p,
+    pitch: aside ? Math.min(90, Math.max(-90, pitch0 + (pitch1 - pitch0) * p + extra.detour.pitch * aside)) : pitch0 + (pitch1 - pitch0) * p,
     roll: normalizeAngle(roll0 + normalizeAngle(roll1 - roll0) * p),
     fov: fov0 + (fov1 - fov0) * p,
   };
 }
 
 /** The roll/fov part of a pan chunk or segment, in the shape `panPose` takes. */
-const panExtra = (seg) => ({ fromRoll: seg.fromRoll, toRoll: seg.toRoll, fromFov: seg.fromFov, toFov: seg.toFov, curve: seg.panCurve, direction: seg.panDirection });
+const panExtra = (seg) => ({ fromRoll: seg.fromRoll, toRoll: seg.toRoll, fromFov: seg.fromFov, toFov: seg.toFov, curve: seg.panCurve, direction: seg.panDirection, detour: seg.panDetour });
 
 /**
  * v360's h_fov/v_fov at `fov` degrees for the output size, and at a pose
@@ -930,6 +1006,9 @@ export function panFieldOfView(width, height, fromFov, toFov, p, projection = 'f
 }
 
 const SAME = 1e-3;
+
+/** True when a pan's tilt changes on the way: between its cameras, or on its detour. */
+const pitchMovesOf = (seg) => Math.abs((seg.toPitch ?? 0) - (seg.fromPitch ?? 0)) > SAME || Math.abs(seg.panDetour?.pitch ?? 0) > SAME;
 
 /**
  * Split any hold or pan longer than `chunkSeconds` into back-to-back frame
@@ -976,9 +1055,10 @@ export function planChunks(segments, { totalFrames, fps, chunkSeconds, ranges = 
           toFov: seg.toFov,
           panCurve: seg.panCurve,
           panDirection: seg.panDirection,
+          panDetour: seg.panDetour,
           ...(seg.blend ? { blend: seg.blend, toProjection: seg.toProjection, ...(seg.toBulge ? { toBulge: seg.toBulge } : {}) } : {}),
           yawOnly: Boolean(seg.flat) || (seg.type === 'pan' && !seg.blend
-            && Math.abs((seg.toPitch ?? 0) - (seg.fromPitch ?? 0)) <= SAME
+            && !pitchMovesOf(seg)
             && Math.abs(normalizeAngle((seg.toRoll ?? 0) - (seg.fromRoll ?? 0))) <= SAME
             && Math.abs((seg.toFov ?? FOV_DEFAULT) - (seg.fromFov ?? FOV_DEFAULT)) <= SAME),
           flat: Boolean(seg.flat),
@@ -1054,7 +1134,7 @@ export function resolveView({ grid, format, yaws, pitches, rolls, fovs, projecti
 function rebuildsPerFrame(chunk) {
   const rollMoves = Math.abs(normalizeAngle((chunk.toRoll ?? 0) - (chunk.fromRoll ?? 0))) > SAME;
   const fovMoves = Math.abs((chunk.toFov ?? FOV_DEFAULT) - (chunk.fromFov ?? FOV_DEFAULT)) > SAME;
-  const pitchMoves = Math.abs((chunk.toPitch ?? 0) - (chunk.fromPitch ?? 0)) > SAME;
+  const pitchMoves = pitchMovesOf(chunk);
   if (!rollMoves && !fovMoves) return 0.5;
   return (pitchMoves ? 1 : 0) + (rollMoves ? 1 : 0) + (fovMoves ? 2 : 0);
 }
@@ -1243,9 +1323,9 @@ async function renderHold(src, out, { start, yaw, pitch, roll = 0, hfov, vfov, p
  */
 async function renderYawPan(src, out, {
   start, frames, index0, panFrames, fromYaw, toYaw, pitch, roll = 0, hfov, vfov, projection, fov, bulge = null, width, height,
-  preset, crf, threads = 2, watermark = false, overlay = null, num, den, ff, tmp, chunkIndex, panCurve, panDirection, srcW,
+  preset, crf, threads = 2, watermark = false, overlay = null, num, den, ff, tmp, chunkIndex, panCurve, panDirection, panDetour = null, srcW,
 }) {
-  const extra = { curve: panCurve, direction: panDirection };
+  const extra = { curve: panCurve, direction: panDirection, detour: panDetour };
   const pose0 = panPose(fromYaw, toYaw, pitch, pitch, index0, panFrames, extra);
   const cmdFile = path.join(tmp, `scroll-${chunkIndex}.cmd`);
   const poseAt = (n) => panPose(fromYaw, toYaw, pitch, pitch, index0 + n, panFrames, extra);
@@ -1386,10 +1466,10 @@ async function renderPitchPan(src, out, {
   start, frames, index0, panFrames, fromYaw, toYaw, fromPitch, toPitch,
   fromRoll = 0, toRoll = 0, fromFov = FOV_DEFAULT, toFov = FOV_DEFAULT, projection = 'flat', bulge = null,
   width, height, preset, crf, threads = 2, watermark = false, overlay = null,
-  num, den, ff, tmp, chunkIndex, panCurve, panDirection, srcW,
+  num, den, ff, tmp, chunkIndex, panCurve, panDirection, panDetour = null, srcW,
 }) {
-  const extra = { fromRoll, toRoll, fromFov, toFov, curve: panCurve, direction: panDirection };
-  const pitchMoves = Math.abs((toPitch ?? 0) - (fromPitch ?? 0)) > SAME;
+  const extra = { fromRoll, toRoll, fromFov, toFov, curve: panCurve, direction: panDirection, detour: panDetour };
+  const pitchMoves = pitchMovesOf({ fromPitch, toPitch, panDetour });
   const rollMoves = Math.abs(normalizeAngle(toRoll - fromRoll)) > SAME;
   const fovMoves = Math.abs(toFov - fromFov) > SAME;
   const poseAt = (n) => panPose(fromYaw, toYaw, fromPitch, toPitch, index0 + n, panFrames, extra);
@@ -1533,7 +1613,7 @@ async function renderStabilized(src, out, {
 async function renderPanPreview(src, out, {
   start, fromYaw, toYaw, fromPitch, toPitch, pitch = 0, roll = 0, hfov, vfov, projection, fov, bulge = null, width, height,
   num, den, tmp, preset, crf, sampleFps, parallel, direct = false,
-  frames, index0 = 0, panFrames, seekFrame = 0, seekOrigin = 0, ff = (args) => run(FFMPEG, args), disk, panCurve, panDirection,
+  frames, index0 = 0, panFrames, seekFrame = 0, seekOrigin = 0, ff = (args) => run(FFMPEG, args), disk, panCurve, panDirection, panDetour = null,
 }) {
   fromPitch = fromPitch ?? pitch;
   toPitch = toPitch ?? pitch;
@@ -1566,13 +1646,10 @@ async function renderPanPreview(src, out, {
     framesDir = fs.mkdtempSync(path.join(tmp, 'pan-'));
 
     const samples = Array.from({ length: sampleCount }, (_, i) => path.join(framesDir, `s${String(i).padStart(4, '0')}.png`));
-    const denom = Math.max(1, parentFrames - 1);
     await runPooled(sampleCount, parallel, (i) => {
       const along = sampleCount <= 1 ? 0 : Math.round((i * (outputFrames - 1)) / (sampleCount - 1));
       const global = index0 + along;
-      const p = parentFrames <= 1 ? 0 : panProgress(panCurve, global / denom);
-      const yaw = normalizeAngle(fromYaw + panYawDelta(fromYaw, toYaw, panDirection) * p);
-      const framePitch = fromPitch + (toPitch - fromPitch) * p;
+      const { yaw, pitch: framePitch } = panPose(fromYaw, toYaw, fromPitch, toPitch, global, parentFrames, { curve: panCurve, direction: panDirection, detour: panDetour });
       const t = direct ? seekTimestamp(seekFrame + along, num, den, seekOrigin) : seekTimestamp(along, num, den);
       return ff([
         '-hide_banner', '-loglevel', 'error', '-y', '-threads', '1', '-filter_threads', '1',
@@ -1790,6 +1867,7 @@ export async function renderFromEdl(src, out, edl, {
       fov: seg.type === 'hold' ? seg.fov : seg.fromFov,
       panCurve: seg.panCurve,
       panDirection: seg.panDirection,
+      panDetour: seg.panDetour,
       width,
       height,
       preset,
