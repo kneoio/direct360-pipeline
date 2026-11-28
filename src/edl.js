@@ -26,6 +26,9 @@
  * projection, tilting and widening, with only a short fade at the flat end. `transitionKinds` says which a switch
  * allows.
  *
+ * A switch right after a skip joins two moments of the footage, so nothing can turn from one to the other: a pan or a
+ * planet there is a cut, and `blend` (with panSpeed, any two pictures) is a crossfade of the two shots (CROSSFADE_DEG).
+ *
  * An entry may carry its own camera settings, `view`: any of `yaw`, `pitch`, `roll`, `fov`, `projection`, `bulge`. They
  * replace the footage's layout for that camera from that entry on, until the next entry; what `view` leaves out is
  * the layout's. So the same camera cut to twice can be aimed, zoomed and shaped differently each time.
@@ -714,23 +717,29 @@ function aimDistance(yawA, pitchA, yawB, pitchB, rollA = 0, rollB = 0, fovA = FO
   return Math.hypot(Math.abs(panYawDelta(yawA, yawB, direction)), pitchB - pitchA, angularDistance(rollA, rollB), fovB - fovA);
 }
 
+/** A crossfade lasts this many degrees over its entry's panSpeed: 2 s at 15 degrees a second, half of it each side of the join. */
+export const CROSSFADE_DEG = 30;
+
 /**
- * The last moment up to `t` that the output shows, given the kept `ranges` ({ start, end } in source seconds; null:
- * all of it): `t` itself when the moment just before it is kept, else the end of the last kept range before it (a cut
- * right after a skip). With nothing kept before `t`, `t`.
+ * The skip right before a cut at `t`, given the kept `ranges` ({ start, end } in source seconds; null: all of it), or
+ * null when the moment just before `t` is kept: `before` is the kept range the output shows up to the skip, `after` the
+ * one it goes on with (null: none).
  */
-export function visibleEnd(t, ranges) {
-  if (!Array.isArray(ranges) || !ranges.length) return t;
+export function skipBefore(t, ranges) {
+  if (!Array.isArray(ranges) || !ranges.length) return null;
   const eps = 1e-3;
-  if (ranges.some((r) => Number(r.start) < t - eps && Number(r.end) >= t - eps)) return t;
-  const ends = ranges.map((r) => Number(r.end)).filter((end) => Number.isFinite(end) && end <= t + eps);
-  return ends.length ? Math.max(...ends) : t;
+  if (ranges.some((r) => r.start < t - eps && r.end >= t - eps)) return null;
+  const before = ranges.filter((r) => r.end <= t + eps).sort((a, b) => b.end - a.end)[0] ?? null;
+  const after = ranges.filter((r) => r.start >= t - eps).sort((a, b) => a.start - b.start)[0] ?? null;
+  return { before, after };
 }
 
 /**
- * `ranges` (the kept stretches, as the render keeps them) moves a pan into a cut that comes right after a skip: it
- * ends where the skip starts, the last moment the output shows, instead of inside the skip, where the render would
- * drop it and leave a hard cut.
+ * `ranges` (the kept stretches, as the render keeps them) say which cuts come right after a skip. There a move is a cut,
+ * or with `blend` a crossfade: two holds with a `fade`, up to the skip and from its end, each half of the crossfade. In
+ * the first the old camera plays and the new shot's first frame fades in over it, in the second the new camera plays and
+ * the old shot's last frame fades out, so the output keeps its length and its sound, and nothing skipped is shown. Each
+ * half takes at most what its side has: the old shot back to its own start, half of the new one.
  */
 export function planSegments(edl, cameras, pitches, duration, flat = false, rolls = null, fovs = null, { withCameras = false, projections = null, bulges = null, ranges = null } = {}) {
   if (flat) {
@@ -767,9 +776,35 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     const to = entry ? poseOf(entry) : null;
     // v360's output cannot change while it runs, and pannini has no runtime zoom: those moves are cuts, unless the
     // entry asks for a transition this pair allows. The warp of a bowed frame is fixed too.
+    const skip = entry ? skipBefore(entry.t, ranges) : null;
+    if (skip?.before && skip.after && entry.panSpeed > 0 && sanitizePanKind(entry.panKind) === 'blend') {
+      const join = skip.before.end;
+      const resume = skip.after.start;
+      const next = Math.min(edl[i + 1]?.t ?? duration, skip.after.end, duration);
+      const half = Math.min(CROSSFADE_DEG / entry.panSpeed / 2, join - Math.max(cursor, skip.before.start), (next - resume) / 2);
+      if (half > SAME) {
+        const hold = (start, end, pose, fade = null) => {
+          if (end <= start) return;
+          segments.push({
+            type: 'hold', start, dur: end - start, end, yaw: pose.yaw, pitch: pose.pitch, roll: pose.roll, fov: pose.fov, projection: pose.projection,
+            ...(hasBulge(pose.bulge) ? { bulge: pose.bulge } : {}),
+            ...(withCameras ? { camera: pose.index + 1 } : {}),
+            ...(fade ? { fade } : {}),
+          });
+        };
+        const view = ({ yaw, pitch, roll, fov, projection, bulge }) => ({ yaw, pitch, roll, fov, projection, bulge: hasBulge(bulge) ? bulge : null });
+        hold(cursor, join - half, cur);
+        hold(join - half, join, cur, { side: 'out', at: resume, view: view(to) });
+        hold(join, resume, cur);
+        hold(resume, resume + half, to, { side: 'in', at: join, view: view(cur) });
+        cursor = resume + half;
+        cur = to;
+        continue;
+      }
+    }
     const same = !entry || samePicture(cur, to);
     const kind = same ? null : sanitizePanKind(entry.panKind);
-    const allowed = same || (kind && transitionKinds(cur, to).includes(kind));
+    const allowed = !skip && (same || (kind && transitionKinds(cur, to).includes(kind)));
     const speed = allowed ? (entry?.panSpeed || 0) : 0;
     const panCurve = speed > 0 ? sanitizePanCurve(entry.panCurve) : null;
     const panDirection = speed > 0 ? sanitizePanDirection(entry.panDirection) : null;
@@ -782,11 +817,9 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     // whole preceding hold, but never run past its start (which would mean
     // seeking to a negative timestamp). If the requested speed doesn't fit,
     // the pan is shorter than asked for rather than corrupting the timeline.
-    // It ends at the last moment the output shows before the cut (the cut itself, or where a skip before it starts).
-    const panEnd = entry && speed > 0 ? visibleEnd(nextT, ranges) : nextT;
-    const room = Math.max(0, panEnd - cursor);
+    const room = Math.max(0, nextT - cursor);
     const pan = Math.min(desiredPan, room);
-    const holdEnd = pan > 0 ? panEnd - pan : nextT;
+    const holdEnd = pan > 0 ? nextT - pan : nextT;
     if (holdEnd > cursor) {
       segments.push({
         type: 'hold', start: cursor, dur: holdEnd - cursor, yaw: cur.yaw, pitch: cur.pitch, roll: cur.roll, fov: cur.fov, projection: cur.projection,
@@ -920,7 +953,7 @@ export function planChunks(segments, { totalFrames, fps, chunkSeconds, ranges = 
   segments.forEach((seg, segIndex) => {
     const end = segIndex === segments.length - 1
       ? totalFrames
-      : Math.min(totalFrames, Math.max(frame + 1, Math.round((seg.start + seg.dur) * fps)));
+      : Math.min(totalFrames, Math.max(frame + 1, Math.round((seg.end ?? seg.start + seg.dur) * fps)));
     const segFrames = Math.max(0, end - frame);
     ranges.forEach((range, rangeIndex) => {
       let offset = Math.max(0, range.fromFrame - frame);
@@ -949,6 +982,8 @@ export function planChunks(segments, { totalFrames, fps, chunkSeconds, ranges = 
             && Math.abs(normalizeAngle((seg.toRoll ?? 0) - (seg.fromRoll ?? 0))) <= SAME
             && Math.abs((seg.toFov ?? FOV_DEFAULT) - (seg.fromFov ?? FOV_DEFAULT)) <= SAME),
           flat: Boolean(seg.flat),
+          // A crossfade's other shot is one frame of it: the first after the skip, or the last before it.
+          ...(seg.fade ? { fade: { ...seg.fade, frame: Math.max(0, Math.min(totalFrames, Math.round(seg.fade.at * fps)) - (seg.fade.side === 'in' ? 1 : 0)) } } : {}),
           projection: seg.projection,
           ...(seg.bulge ? { bulge: seg.bulge } : {}),
           segIndex,
@@ -1135,6 +1170,46 @@ function v360Filter(yaw, pitch, hfov, vfov, width, height, { resetRot = false, i
   return `v360=input=e:output=${stage.output}:yaw=${Number(yaw).toFixed(3)}:pitch=${Number(pitch).toFixed(3)}:roll=${tilt}:h_fov=${+Number(hfov).toFixed(4)}:v_fov=${+Number(vfov).toFixed(4)}:w=${stage.w}:h=${stage.h}${sample}${rot}${stage.post}`;
 }
 
+/**
+ * A hold's filters and inputs: its `chain`, with a crossfade's still laid over it (`fade`: the still's file, the chunk's
+ * place `index0` in its half of `total` frames), then the overlay and the watermark.
+ */
+function holdInputs(src, chain, { start, width, height, threads, watermark, overlay, fade, num, den }) {
+  const args = [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-threads', String(threads),
+    '-filter_threads', String(threads),
+    '-ss', String(start), '-i', src,
+  ];
+  if (watermark) args.push('-i', WATERMARK);
+  if (fade) args.push('-i', fade.file);
+  if (!fade && !watermark) return [...args, '-vf', withOverlay(chain, overlay)];
+  let graph = `[0:v]${withOverlay(chain, overlay)}`;
+  if (fade) {
+    const sec = den / num;
+    // One fade over the whole crossfade: the first half of it here, or the second, at the middle of each frame.
+    const at = fade.index0 + (fade.side === 'in' ? fade.total : 0) + 0.5;
+    const still = `[${watermark ? 2 : 1}:v]loop=loop=-1:size=1:start=0,settb=1/90000,setpts=(N+${at})*${sec.toFixed(10)}/TB,format=yuva420p,`
+      + `fade=t=${fade.side === 'in' ? 'out' : 'in'}:st=0:d=${(2 * fade.total * sec).toFixed(8)}:alpha=1,setpts=PTS-STARTPTS[still]`;
+    graph = `${still};[0:v]${chain}[live];${withOverlay('[live][still]overlay=0:0:format=yuv420,setpts=PTS-STARTPTS', overlay)}`;
+  }
+  return [...args, '-filter_complex_threads', String(threads), '-filter_complex', watermark ? watermarkOverlay(width, height, `${graph}[base];[base]`) : graph];
+}
+
+/** The still of a crossfade: the frame of the other shot at `start`, through its camera, kept without loss. */
+async function renderStill(src, out, { start, yaw, pitch, roll, resetRot, projection, fov, bulge, width, height, threads = 2, ff }) {
+  const { hfov, vfov } = projectedFieldOfView(width, height, fov, projection, bulge);
+  await ff([
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-threads', String(threads),
+    '-filter_threads', String(threads),
+    '-ss', String(start), '-i', src,
+    '-frames:v', '1', '-an',
+    '-vf', `${v360Filter(yaw, pitch, hfov, vfov, width, height, { resetRot, roll, projection, fov, bulge })},format=yuv420p`,
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-qp', '0', out,
+  ], 'heavy');
+}
+
 async function renderFlatHold(src, out, { start, srcW, srcH, width, height, preset, crf, threads = 2, watermark = false, overlay = null, frames, num, den, ff = (args) => run(FFMPEG, args) }) {
   const chain = withOverlay(flatFitFilter(srcW, srcH, width, height), overlay);
   const args = [
@@ -1152,19 +1227,9 @@ async function renderFlatHold(src, out, { start, srcW, srcH, width, height, pres
   await ff(args, 'heavy');
 }
 
-async function renderHold(src, out, { start, yaw, pitch, roll = 0, hfov, vfov, projection, fov, bulge = null, width, height, preset, crf, threads = 2, watermark = false, overlay = null, frames, num, den, ff = (args) => run(FFMPEG, args) }) {
-  const chain = withOverlay(`${v360Filter(yaw, pitch, hfov, vfov, width, height, { roll, projection, fov, bulge })},setpts=PTS-STARTPTS`, overlay);
-  const args = [
-    '-hide_banner', '-loglevel', 'error', '-y',
-    '-threads', String(threads),
-    '-filter_threads', String(threads),
-    '-ss', String(start), '-i', src,
-  ];
-  if (watermark) {
-    args.push('-i', WATERMARK, '-filter_complex_threads', String(threads), '-filter_complex', watermarkOverlay(width, height, `[0:v]${chain}[base];[base]`));
-  } else {
-    args.push('-vf', chain);
-  }
+async function renderHold(src, out, { start, yaw, pitch, roll = 0, hfov, vfov, projection, fov, bulge = null, width, height, preset, crf, threads = 2, watermark = false, overlay = null, fade = null, frames, num, den, ff = (args) => run(FFMPEG, args) }) {
+  const chain = `${v360Filter(yaw, pitch, hfov, vfov, width, height, { roll, projection, fov, bulge })},setpts=PTS-STARTPTS`;
+  const args = holdInputs(src, chain, { start, width, height, threads, watermark, overlay, fade, num, den });
   args.push(...x264Args({ threads, preset, crf, num, den, frames }), out);
   await ff(args, 'heavy');
 }
@@ -1431,7 +1496,7 @@ export function stabilizedCommands(angles, { num, den, rotStep = 1, target = 'v3
 }
 
 async function renderStabilized(src, out, {
-  start, frames, angles, hfov, vfov, views = null, projection = 'flat', fov = FOV_DEFAULT, bulge = null, width, height, preset, crf, threads = 2, watermark = false, overlay = null,
+  start, frames, angles, hfov, vfov, views = null, projection = 'flat', fov = FOV_DEFAULT, bulge = null, width, height, preset, crf, threads = 2, watermark = false, overlay = null, fade = null,
   num, den, ff, tmp, chunkIndex, rotStep = 1, blurPx = null,
 }) {
   const cmdFile = path.join(tmp, `stab-${chunkIndex}.cmd`);
@@ -1448,18 +1513,8 @@ async function renderStabilized(src, out, {
   if (views) ({ hfov, vfov } = views[0]);
   const stage = projectionStage(projection, width, height, fov, bulge);
   const v360 = `v360@s=input=e:output=${stage.output}:yaw=${a0.yaw.toFixed(4)}:pitch=${a0.pitch.toFixed(4)}:roll=${a0.roll.toFixed(4)}:h_fov=${hfov}:v_fov=${vfov}:w=${stage.w}:h=${stage.h}:reset_rot=1${stage.post}`;
-  const chain = withOverlay(`setpts=PTS-STARTPTS,sendcmd=f='${filterPath(cmdFile)}',${shift}${v360},setpts=PTS-STARTPTS`, overlay);
-  const args = [
-    '-hide_banner', '-loglevel', 'error', '-y',
-    '-threads', String(threads),
-    '-filter_threads', String(threads),
-    '-ss', String(start), '-i', src,
-  ];
-  if (watermark) {
-    args.push('-i', WATERMARK, '-filter_complex_threads', String(threads), '-filter_complex', watermarkOverlay(width, height, `[0:v]${chain}[base];[base]`));
-  } else {
-    args.push('-vf', chain);
-  }
+  const chain = `setpts=PTS-STARTPTS,sendcmd=f='${filterPath(cmdFile)}',${shift}${v360},setpts=PTS-STARTPTS`;
+  const args = holdInputs(src, chain, { start, width, height, threads, watermark, overlay, fade, num, den });
   args.push(...x264Args({ threads, preset, crf, num, den, frames }), out);
   await ff(args, 'pitch');
 }
@@ -1747,6 +1802,18 @@ export async function renderFromEdl(src, out, edl, {
         : null,
       ff,
     };
+    if (seg.fade) {
+      const { view: other, frame, side } = seg.fade;
+      const corr = stabilization?.corrections;
+      const aim = corr ? viewAngles([corr[Math.min(corr.length - 1, frame)]], other)[0] : other;
+      const still = path.join(tmp, `still-${i}.mp4`);
+      await renderStill(src, still, {
+        start: seekTimestamp(frame, num, den, seekOrigin), yaw: aim.yaw, pitch: aim.pitch, roll: aim.roll, resetRot: Boolean(corr),
+        projection: other.projection, fov: other.fov, bulge: other.bulge, width, height, threads, ff,
+      });
+      disk.note();
+      shared.fade = { file: still, side, index0: seg.index0, total: seg.panFrames };
+    }
     if (seg.blend) {
       const pose = (n) => panPose(seg.fromYaw, seg.toYaw, seg.fromPitch ?? 0, seg.toPitch ?? seg.fromPitch ?? 0, seg.index0 + n, seg.panFrames, panExtra(seg));
       const poses = Array.from({ length: seg.frames }, (_, n) => pose(n));
@@ -1833,7 +1900,7 @@ export async function renderFromEdl(src, out, edl, {
     files[i] = file;
     completed += 1;
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
-    const kind = seg.blend ? `${seg.blend}${stabilization ? ' stab' : ''}` : stabilization && !seg.flat ? `${seg.type} stab` : seg.flat ? 'hold fit' : (seg.type === 'pan' ? (seg.yawOnly ? 'pan yaw' : 'pan pitch') : seg.type);
+    const kind = seg.fade ? `crossfade${stabilization ? ' stab' : ''}` : seg.blend ? `${seg.blend}${stabilization ? ' stab' : ''}` : stabilization && !seg.flat ? `${seg.type} stab` : seg.flat ? 'hold fit' : (seg.type === 'pan' ? (seg.yawOnly ? 'pan yaw' : 'pan pitch') : seg.type);
     const absolute = rangeFrom + i;
     log?.(`chunk ${absolute + 1}/${allChunks.length} ${kind} ${seg.frames}f in ${seconds}s`);
     onSegment?.(seg, i, chunks.length, completed);
