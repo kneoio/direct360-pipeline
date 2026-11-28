@@ -27,7 +27,7 @@ import { buildEquirectProxy, buildFlatProxy } from '../src/matrix.js';
 import { stitchGopro } from '../src/gopro.js';
 import { captureTelemetry, captureOrientation, orientationLogLine } from '../src/telemetry.js';
 import { startDiskWatch } from '../src/ffmpegTools.js';
-import { workerVersion } from '../src/version.js';
+import { PIPELINE_VERSION, workerVersion } from '../src/version.js';
 import { assertOverlayAvailable, OVERLAY_UNAVAILABLE } from '../src/overlayFilter.js';
 import { computeCorrection, decodeOrientation, stabModeValid } from '../src/stabilize.js';
 import { cacheFile, cacheKey, storeProduced, volumeCacheDir } from './volumeCache.js';
@@ -1117,8 +1117,8 @@ export function workerInfo(env = process.env) {
   if (buildInfo) return buildInfo;
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const { version, commit } = workerVersion(root);
-  buildInfo = { version, commit, ...placeOf(env) };
-  log(`worker version ${version}${commit ? ` (commit ${commit})` : ''}, datacenter ${buildInfo.dc || 'unknown'}, endpoint ${buildInfo.endpoint || 'unknown'}, cache volume ${buildInfo.volume ? 'mounted' : 'not mounted'}`);
+  buildInfo = { pipeline: PIPELINE_VERSION, version, commit, ...placeOf(env) };
+  log(`pipeline version ${PIPELINE_VERSION}, worker version ${version}${commit ? ` (commit ${commit})` : ''}, datacenter ${buildInfo.dc || 'unknown'}, endpoint ${buildInfo.endpoint || 'unknown'}, cache volume ${buildInfo.volume ? 'mounted' : 'not mounted'}`);
   return buildInfo;
 }
 
