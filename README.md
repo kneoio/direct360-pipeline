@@ -30,15 +30,26 @@ npm test
 Node 20 or newer, on Linux, with `ffmpeg`, `ffprobe` and `python3` on `PATH` (several tests render real video).
 `aria2c` and `gpmf2json` (set `GPMF2JSON`) are used where installed.
 
+## Versions: one commit everywhere
+
+The pipeline's version is its commit. Each build writes `manifest.json` (`{"pipeline": "<commit>"}`) and every job
+logs `pipeline <commit>` at its start. To change the pipeline:
+
+1. Push to `master`. RunPod builds both endpoints (`direct360-render`, `direct360-gpu`) from that commit by itself,
+   within seconds of the push (endpoint → Builds).
+2. Pin the same commit in direct360-server's `package.json` (the server logs `pipeline <commit>` at startup).
+3. Release the Helper Agent built from the same commit (direct360-agent, Actions → Release, `pipeline_ref`).
+
+When the server, a RunPod job and an agent job log the same `pipeline <commit>`, they run the same code.
+
 ## RunPod worker
 
 ```sh
-docker build -f worker/Dockerfile --build-arg GIT_SHA=$(git rev-parse --short HEAD) .
+docker build -f worker/Dockerfile .
 ```
 
-RunPod → Serverless → New Endpoint → Deploy from a GitHub repository: this repo, Dockerfile path `worker/Dockerfile`,
-build context the repo root. RunPod rebuilds the workers on a new release of this repo: after a worker change, run
-Actions → Release worker, which releases master's current commit as `worker-<run number>`.
+The build needs `.git` (for `manifest.json`). RunPod endpoints: Deploy from a GitHub repository, this repo, branch
+`master`, Dockerfile path `worker/Dockerfile`, build context the repo root.
 
 ## Using it from another project
 
