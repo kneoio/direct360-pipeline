@@ -215,25 +215,30 @@ function curvePoints(raw) {
 }
 
 /**
- * A pan's detour (`panDetour`: {yaw, pitch, curve?}, degrees): the pan looks that much aside of its path, as much as
+ * A pan's detour (`panDetour`: {yaw, pitch, roll?, curve?}, degrees): the pan looks that much aside of its path, and
+ * leans that much (`roll`), as much as
  * `curve` says along the pan's length (levels 0..100, 0 at both ends, so the pan still starts and ends exactly on its
  * cameras). The default leaves and comes back softly, furthest in the middle.
  */
 export const DETOUR_CURVE = [{ at: 0, level: 0, slope: 0 }, { at: 0.5, level: 100, slope: 0 }, { at: 1, level: 0, slope: 0 }];
 /** The most a pan with a detour may turn, degrees a second (or the pan's own fastest, if that is more). */
 export const DETOUR_SPEED = 60;
+/** The most a detour leans, degrees each way. */
+export const DETOUR_ROLL = 45;
 const DETOUR_STEPS = 128;
 
 /** `raw` as a detour, or null when it is none (no offset, or not numbers). A curve that does not end on 0 is dropped. */
 export function sanitizePanDetour(raw) {
   const yaw = Number(raw?.yaw);
   const pitch = Number(raw?.pitch);
-  if (!Number.isFinite(yaw) || !Number.isFinite(pitch) || (!yaw && !pitch)) return null;
+  const roll = Number(raw?.roll ?? 0);
+  if (![yaw, pitch, roll].every(Number.isFinite) || (!yaw && !pitch && !roll)) return null;
   const curve = curvePoints(raw.curve);
   const usable = curve && curve[0].level === 0 && curve.at(-1).level === 0;
   return {
     yaw: Math.min(180, Math.max(-180, yaw)),
     pitch: Math.min(90, Math.max(-90, pitch)),
+    ...(roll ? { roll: Math.min(DETOUR_ROLL, Math.max(-DETOUR_ROLL, roll)) } : {}),
     ...(usable ? { curve } : {}),
   };
 }
@@ -250,10 +255,10 @@ export function detourWeight(detour, x) {
 }
 
 /**
- * `detour` as a pan `dur` seconds long turning `yaw` and `pitch` degrees on the speed curve `panCurve` can do it: made
+ * `detour` as a pan `dur` seconds long turning `yaw`, `pitch` and `roll` degrees on the speed curve `panCurve` can do it: made
  * smaller, all along, where the pan would turn faster than DETOUR_SPEED (or its own fastest). The web editor's fitDetour.
  */
-export function fitDetour(detour, { yaw, pitch, dur, panCurve = null }) {
+export function fitDetour(detour, { yaw, pitch, roll = 0, dur, panCurve = null }) {
   if (!detour || !(dur > 0)) return null;
   const h = dur / DETOUR_STEPS;
   const steps = Array.from({ length: DETOUR_STEPS }, (_, i) => {
@@ -261,18 +266,18 @@ export function fitDetour(detour, { yaw, pitch, dur, panCurve = null }) {
     const b = (i + 1) / DETOUR_STEPS;
     const p = (panProgress(panCurve, b) - panProgress(panCurve, a)) / h;
     const w = (detourWeight(detour, b) - detourWeight(detour, a)) / h;
-    return { vx: yaw * p, vy: pitch * p, dx: detour.yaw * w, dy: detour.pitch * w };
+    return { vx: yaw * p, vy: pitch * p, vz: roll * p, dx: detour.yaw * w, dy: detour.pitch * w, dz: (detour.roll ?? 0) * w };
   });
-  const limit = Math.max(DETOUR_SPEED, ...steps.map((s) => Math.hypot(s.vx, s.vy)));
+  const limit = Math.max(DETOUR_SPEED, ...steps.map((s) => Math.hypot(s.vx, s.vy, s.vz)));
   let k = 1;
-  for (const { vx, vy, dx, dy } of steps) {
-    const dd = dx * dx + dy * dy;
+  for (const { vx, vy, vz, dx, dy, dz } of steps) {
+    const dd = dx * dx + dy * dy + dz * dz;
     if (dd < 1e-12) continue;
-    const vd = vx * dx + vy * dy;
-    k = Math.min(k, (-vd + Math.sqrt(Math.max(0, vd * vd + dd * (limit * limit - vx * vx - vy * vy)))) / dd);
+    const vd = vx * dx + vy * dy + vz * dz;
+    k = Math.min(k, (-vd + Math.sqrt(Math.max(0, vd * vd + dd * (limit * limit - vx * vx - vy * vy - vz * vz)))) / dd);
   }
   k = Math.max(0, k);
-  return { ...detour, yaw: detour.yaw * k, pitch: detour.pitch * k };
+  return { ...detour, yaw: detour.yaw * k, pitch: detour.pitch * k, ...(detour.roll ? { roll: detour.roll * k } : {}) };
 }
 
 /** 'left' or 'right' as given, else null (the short way). */
@@ -903,7 +908,7 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     const holdEnd = pan > 0 ? nextT - pan : nextT;
     // A detour is a plain pan's: a transition's path is its own.
     const panDetour = pan > 0 && !kind
-      ? fitDetour(sanitizePanDetour(entry.panDetour), { yaw: panYawDelta(cur.yaw, to.yaw, panDirection), pitch: to.pitch - cur.pitch, dur: pan, panCurve })
+      ? fitDetour(sanitizePanDetour(entry.panDetour), { yaw: panYawDelta(cur.yaw, to.yaw, panDirection), pitch: to.pitch - cur.pitch, roll: normalizeAngle(to.roll - cur.roll), dur: pan, panCurve })
       : null;
     if (holdEnd > cursor) {
       segments.push({
@@ -978,7 +983,7 @@ export function chunkMinSeconds(clipDuration, cores, env = process.env) {
  * Yaw, pitch, roll and fov on the same ease the per-frame pan uses.
  * `unwrapped` does not fold at ±180. Roll takes the short way round like yaw.
  * `extra` carries the other two channels: {fromRoll, toRoll, fromFov, toFov};
- * left out they stay at 0° and the default fov. Its `detour` (fitDetour's) takes yaw and pitch aside on the way.
+ * left out they stay at 0° and the default fov. Its `detour` (fitDetour's) takes yaw, pitch and roll aside on the way.
  */
 export function panPose(fromYaw, toYaw, fromPitch, toPitch, index, panFrames, extra = {}) {
   const denom = Math.max(1, panFrames - 1);
@@ -998,7 +1003,7 @@ export function panPose(fromYaw, toYaw, fromPitch, toPitch, index, panFrames, ex
     unwrapped,
     yaw: normalizeAngle(unwrapped),
     pitch: aside ? Math.min(90, Math.max(-90, pitch0 + (pitch1 - pitch0) * p + extra.detour.pitch * aside)) : pitch0 + (pitch1 - pitch0) * p,
-    roll: normalizeAngle(roll0 + normalizeAngle(roll1 - roll0) * p),
+    roll: normalizeAngle(roll0 + normalizeAngle(roll1 - roll0) * p + (aside && extra.detour.roll ? extra.detour.roll * aside : 0)),
     fov: fov0 + (fov1 - fov0) * p,
   };
 }
@@ -1018,6 +1023,9 @@ export function panFieldOfView(width, height, fromFov, toFov, p, projection = 'f
 }
 
 const SAME = 1e-3;
+
+/** True when a pan's roll changes on the way: between its cameras, or on its detour. */
+const rollMovesOf = (seg) => Math.abs(normalizeAngle((seg.toRoll ?? 0) - (seg.fromRoll ?? 0))) > SAME || Math.abs(seg.panDetour?.roll ?? 0) > SAME;
 
 /** True when a pan's tilt changes on the way: between its cameras, or on its detour. */
 const pitchMovesOf = (seg) => Math.abs((seg.toPitch ?? 0) - (seg.fromPitch ?? 0)) > SAME || Math.abs(seg.panDetour?.pitch ?? 0) > SAME;
@@ -1071,7 +1079,7 @@ export function planChunks(segments, { totalFrames, fps, chunkSeconds, ranges = 
           ...(seg.blend ? { blend: seg.blend, toProjection: seg.toProjection, ...(seg.toBulge ? { toBulge: seg.toBulge } : {}) } : {}),
           yawOnly: Boolean(seg.flat) || (seg.type === 'pan' && !seg.blend
             && !pitchMovesOf(seg)
-            && Math.abs(normalizeAngle((seg.toRoll ?? 0) - (seg.fromRoll ?? 0))) <= SAME
+            && !rollMovesOf(seg)
             && Math.abs((seg.toFov ?? FOV_DEFAULT) - (seg.fromFov ?? FOV_DEFAULT)) <= SAME),
           flat: Boolean(seg.flat),
           // A crossfade's other shot is one frame of it: the first after the skip, or the last before it.
@@ -1144,7 +1152,7 @@ export function resolveView({ grid, format, yaws, pitches, rolls, fovs, projecti
  * on every frame, and a fov change is two commands (h_fov and v_fov).
  */
 function rebuildsPerFrame(chunk) {
-  const rollMoves = Math.abs(normalizeAngle((chunk.toRoll ?? 0) - (chunk.fromRoll ?? 0))) > SAME;
+  const rollMoves = rollMovesOf(chunk);
   const fovMoves = Math.abs((chunk.toFov ?? FOV_DEFAULT) - (chunk.fromFov ?? FOV_DEFAULT)) > SAME;
   const pitchMoves = pitchMovesOf(chunk);
   if (!rollMoves && !fovMoves) return 0.5;
@@ -1486,7 +1494,7 @@ async function renderPitchPan(src, out, {
 }) {
   const extra = { fromRoll, toRoll, fromFov, toFov, curve: panCurve, direction: panDirection, detour: panDetour };
   const pitchMoves = pitchMovesOf({ fromPitch, toPitch, panDetour });
-  const rollMoves = Math.abs(normalizeAngle(toRoll - fromRoll)) > SAME;
+  const rollMoves = rollMovesOf({ fromRoll, toRoll, panDetour });
   const fovMoves = Math.abs(toFov - fromFov) > SAME;
   const poseAt = (n) => panPose(fromYaw, toYaw, fromPitch, toPitch, index0 + n, panFrames, extra);
   const viewAt = (pose) => panFieldOfView(width, height, fromFov, toFov, pose.p, projection, bulge);

@@ -85,3 +85,40 @@ test('rendered: the middle of the pan looks where the detour says, and the ends 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a detour can lean too: back upright at both ends, 45 degrees at most, inside the same speed limit', () => {
+  const list = poses(plan({ yaw: 0, pitch: 0, roll: 20 }));
+  assert.ok(Math.abs(list[120].roll - 20) < 1e-9 && list[0].roll === 0 && Math.abs(list.at(-1).roll) < 1e-9);
+  assert.deepEqual(sanitizePanDetour({ yaw: 0, pitch: 0, roll: -90 }), { yaw: 0, pitch: 0, roll: -45 });
+  assert.equal(sanitizePanDetour({ yaw: 0, pitch: 0, roll: 'x' }), null);
+  assert.deepEqual(sanitizePanDetour({ yaw: 3, pitch: 0, roll: 0 }), { yaw: 3, pitch: 0 });
+  const fast = plan({ yaw: 0, pitch: 0, roll: 45 }, { speed: 50 });
+  assert.ok(fast.panDetour.roll < 45);
+  const chunk = planChunks([plan({ yaw: 0, pitch: 0, roll: 20 })], { totalFrames: 60, fps: 30, chunkSeconds: 4 })[0];
+  assert.equal(chunk.yawOnly, false);
+});
+
+for (const [label, extra] of [['plain', {}], ['stabilized', { stabilization: { corrections: Array.from({ length: 60 }, () => [1, 0, 0, 0]) } }]]) {
+  test(`rendered ${label}: the middle of the pan leans as much as its detour says`, { timeout: 120000 }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'detour-roll-'));
+    const ff = (args) => { const r = spawnSync('ffmpeg', ['-v', 'error', '-y', ...args], { maxBuffer: 1 << 28 }); assert.equal(r.status, 0, String(r.stderr)); return r.stdout; };
+    try {
+      const src = path.join(dir, 'src.mp4');
+      ff(['-f', 'lavfi', '-i', 'color=c=black:s=1024x512:r=10:d=6', '-vf', "geq=lum='235-219*Y/H':cb=128:cr=128", '-c:v', 'libx264', '-crf', '8', '-pix_fmt', 'yuv420p', src]);
+      const out = path.join(dir, 'lean.mp4');
+      await renderFromEdl(src, out, [{ t: 0, camera: 1 }, { t: 5, camera: 2, panSpeed: 15, panDetour: { yaw: 0, pitch: 0, roll: 30 } }], { yaws: [0, 45], pitches: [0, 0], fovs: [60, 60], format: 'youtube', width: 320, height: 180, includeAudio: false, watermark: false, ...extra });
+      // The grey ramp runs along the picture's own up: its direction across the middle is the lean.
+      const lean = (n) => {
+        const px = ff(['-i', out, '-vf', `select=eq(n\\,${n}),crop=80:80:120:50,scale=80:80`, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1']);
+        let gx = 0;
+        let gy = 0;
+        for (let i = 0; i < 80; i++) { gx += px[i * 80 + 79] - px[i * 80]; gy += px[79 * 80 + i] - px[i]; }
+        return Math.atan2(gx, -gy) * 180 / Math.PI;
+      };
+      assert.ok(Math.abs(Math.abs(lean(35)) - 30) < 3, `${lean(35)}`);
+      for (const n of [5, 19, 55]) assert.ok(Math.abs(lean(n)) < 2, `frame ${n}: ${lean(n)}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
