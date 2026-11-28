@@ -4,3 +4,4 @@ __pycache__/
 *.o
 worker/gpmf/gpmf2json
 gpu-stitch/gpu-stitch
+manifest.json

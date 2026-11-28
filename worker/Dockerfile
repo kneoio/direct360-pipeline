@@ -2,6 +2,16 @@
 # Build from this repo's root: docker build -f worker/Dockerfile .
 # The pipeline has no npm dependencies, so there is no npm install.
 
+# manifest.json: the commit this image is built from, {"pipeline": "<commit>"} (src/version.js pipelineCommit),
+# logged at the start of every job. Only this stage sees .git; with no .git the build fails.
+FROM debian:bookworm-slim AS manifest
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git \
+ && rm -rf /var/lib/apt/lists/*
+COPY .git /src/.git
+RUN printf '{"pipeline":"%s"}\n' "$(git -c safe.directory='*' -C /src rev-parse --short=7 HEAD)" > /manifest.json \
+ && grep -Eq '"pipeline":"[0-9a-f]{7}"' /manifest.json
+
 # gpmf2json is GoPro's gpmf-parser (tag v2.2.1, MIT or Apache-2.0). The
 # licenses are copied into the runtime image; sources live in worker/gpmf.
 FROM debian:bookworm-slim AS gpmf
@@ -46,11 +56,9 @@ COPY package.json LICENSE ./
 COPY src ./src
 COPY lib ./lib
 COPY worker ./worker
+COPY --from=manifest /manifest.json ./manifest.json
 RUN test -s /app/lib/fonts/DejaVuSansMono.ttf
 RUN test -s /app/lib/fonts/Orbitron-Variable.ttf
-# Shown as the worker's commit in logs and stats; the version itself is a hash of the files.
-ARG GIT_SHA=
-ENV D360_WORKER_VERSION=$GIT_SHA
 # tini reaps grandchildren ffmpeg leaves behind when the job is killed.
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python3", "-u", "/app/worker/handler.py"]

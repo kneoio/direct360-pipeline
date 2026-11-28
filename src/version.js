@@ -8,9 +8,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** The pipeline's version. Raise it with every change; the server, the RunPod worker and the Helper Agent log it. */
-export const PIPELINE_VERSION = '1.0.0';
-
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const IMPORT = /(?:^|\n)\s*(?:import|export)\s[^'"\n]*?from\s*['"](\.[^'"]+)['"]|import\(\s*['"](\.[^'"]+)['"]\s*\)|(?:^|\n)\s*import\s*['"](\.[^'"]+)['"]|new URL\(\s*['"](\.[^'"]+\.js)['"]\s*,\s*import\.meta\.url\s*\)/g;
 
@@ -44,18 +41,22 @@ export function importedFiles(entry) {
   return [...seen];
 }
 
-/** The commit label is D360_WORKER_VERSION and nothing else; RUNPOD_* vars (e.g. RUNPOD_CPU_POD_PODVERSION) are not a commit. */
-export function workerCommit(env = process.env) {
-  const commit = env.D360_WORKER_VERSION || null;
-  return { commit, found: commit ? ['D360_WORKER_VERSION'] : [] };
+/**
+ * The pipeline commit this copy was built from: manifest.json beside package.json, `{"pipeline": "<commit>"}`,
+ * written by the build (worker/Dockerfile for RunPod, the Helper Agent's build/stage.mjs). Null when there is none
+ * (a git checkout).
+ */
+export function pipelineCommit(root = ROOT) {
+  const file = path.join(root, 'manifest.json');
+  if (!fs.existsSync(file)) return null;
+  return JSON.parse(fs.readFileSync(file, 'utf8')).pipeline || null;
 }
 
-/** `{version, commit, found}` for the worker under `root` (the repo root, /app in the image). */
-export function workerVersion(root = ROOT, env = process.env) {
+/** `{version, commit}` for the worker under `root` (the repo root, /app in the image): the files' hash and the pipeline commit. */
+export function workerVersion(root = ROOT) {
   // worker/handler.py is the cloud worker's entry (direct360-server); a checkout of the helper alone has none.
   const files = [path.join(root, 'worker/render.js'), path.join(root, 'worker/handler.py'), ...importedFiles(path.join(root, 'worker/render.js'))].filter((f) => fs.existsSync(f));
-  const { commit, found } = workerCommit(env);
-  return { version: hashFiles(files, root), commit, found };
+  return { version: hashFiles(files, root), commit: pipelineCommit(root) };
 }
 
 /** DIRECT360_APP_VERSION (git sha set at build), else a hash of index.js and every .js, .json and .html under src/, subfolders too. */
