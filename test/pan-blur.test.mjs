@@ -34,7 +34,7 @@ test('blurFilters: nothing for a pan that does not blur; otherwise gblur across 
     assert.equal(blurFilters([0, 0, 0], file, { num: 30, den: 1 }), '');
     assert.equal(fs.existsSync(file), false);
     const f = blurFilters([0, 12, 12, 24], file, { num: 30, den: 1 });
-    assert.match(f, /^sendcmd=f='.*b\.cmd',gblur@mb=sigma=0\.000:sigmaV=0:steps=3,$/);
+    assert.match(f, /^sendcmd=f='.*b\.cmd',gblur@mb=sigma=0\.000:sigmaV=0\.01:steps=3,$/);
     const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
     assert.equal(lines.length, 3);
     assert.match(lines[0], / gblur@mb sigma 0\.000;$/);
@@ -90,7 +90,7 @@ test('a fast pan renders blurred across, as the 360 picture smeared by its turn;
     const smeared = path.join(tmp, 'smeared.png');
     ffmpeg(['-i', out, '-vf', `select=eq(n\\,${at})`, '-frames:v', '1', got]);
     ffmpeg(['-i', src, '-vf', `select=eq(n\\,${at}),${view}`, '-frames:v', '1', sharp]);
-    ffmpeg(['-i', src, '-vf', `select=eq(n\\,${at}),gblur=sigma=${(px / Math.sqrt(12)).toFixed(3)}:sigmaV=0:steps=3,${view}`, '-frames:v', '1', smeared]);
+    ffmpeg(['-i', src, '-vf', `select=eq(n\\,${at}),gblur=sigma=${(px / Math.sqrt(12)).toFixed(3)}:sigmaV=0.01:steps=3,${view}`, '-frames:v', '1', smeared]);
     const toSmeared = psnrOf(got, smeared);
     const toSharp = psnrOf(got, sharp);
     assert.ok(toSmeared >= 28, `matches the smeared picture: PSNR ${toSmeared}`);

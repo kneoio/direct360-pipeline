@@ -1275,6 +1275,11 @@ export function panBlurPixels(poseAt, frames, { fps, fromFov, toFov, width, heig
 
 /** gblur's sigma for a sideways smear `px` long (a box that long has this spread). */
 const blurSigma = (px) => px / Math.sqrt(12);
+/**
+ * gblur's sigmaV: no blur up and down. Not 0: ffmpeg 5.1 (Debian's, in the RunPod image) outputs an all-zero picture,
+ * green, for sigmaV=0 with a sigma above 0. 0.01 looks the same as 0 (PSNR 92 dB on ffmpeg 8).
+ */
+const BLUR_SIGMA_V = 0.01;
 
 /**
  * The filters that blur a chunk's 360 picture across by `pxs` (panBlurPixels), from `cmdFile` which this writes:
@@ -1291,7 +1296,7 @@ export function blurFilters(pxs, cmdFile, { num, den }) {
     last = sigma;
   });
   fs.writeFileSync(cmdFile, `${lines.join('\n')}\n`);
-  return `sendcmd=f='${filterPath(cmdFile)}',gblur@mb=sigma=${blurSigma(pxs[0]).toFixed(3)}:sigmaV=0:steps=3,`;
+  return `sendcmd=f='${filterPath(cmdFile)}',gblur@mb=sigma=${blurSigma(pxs[0]).toFixed(3)}:sigmaV=${BLUR_SIGMA_V}:steps=3,`;
 }
 
 /**
