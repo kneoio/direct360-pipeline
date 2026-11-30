@@ -44,12 +44,12 @@ test('a transition has the place: no opening move after one, no closing move bef
   assert.deepEqual(spans(plan(two({}))), [['open', 0, 2], ['close', 2, 5], ['open', 5, 7], ['hold', 7, 10]]);
 });
 
-test('nothing to do, or no room: a hold; a fixed zoom does not move; never faster than 60 degrees a second', () => {
+test('nothing to do, or no room: a hold; a fixed zoom does not move', () => {
   assert.deepEqual(spans(plan([{ t: 0, camera: 1, openMove: { dur: 2 } }])), [['hold', 0, 10]]);
   const pic = { projection: 'pannini', bulge: null };
   assert.equal(ownMoveOf({ dur: 2, moves: { zoom: ramp(50, 80) } }, 'close', { start: 0, end: 5 }, 0, pic), null);
   const fast = ownMoveOf({ dur: 0.5, moves: { yaw: ramp(50, 100) } }, 'close', { start: 0, end: 5 }, 0, { projection: 'flat', bulge: null });
-  assert.ok(fast.moves.turn < 1);
+  assert.deepEqual(fast.moves, { yaw: ramp(50, 100) }, 'as far as it is drawn, however short');
   assert.equal(sanitizeOwnMove({ dur: 0 }, 'open'), null);
   assert.deepEqual(sanitizeOwnMove({ dur: 2, moves: { yaw: ramp(20, 50), pitch: ramp(50, 20) } }, 'open'), { dur: 2, moves: { yaw: ramp(20, 50) } });
   const [e] = sanitizeEdl([{ t: 0, camera: 1, openMove: open, closeMove: { dur: 'x' } }], 2);

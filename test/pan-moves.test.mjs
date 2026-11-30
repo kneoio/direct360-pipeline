@@ -4,11 +4,10 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { MOVE_SPEED, fitPanMoves, moveAt, panPose, panView, planChunks, planSegments, renderFromEdl, sanitizeEdl, sanitizePanMoves } from '../src/edl.js';
+import { moveAt, panPose, panView, planChunks, planSegments, renderFromEdl, sanitizeEdl, sanitizePanMoves } from '../src/edl.js';
 
 /** Out to `level` in the middle and softly back. */
 const bump = (level) => [{ at: 0, level: 50, slope: 0 }, { at: 0.5, level, slope: 0 }, { at: 1, level: 50, slope: 0 }];
-const GOLDEN = { turn: 0.6844128312053409, yaw: -26.605880441202153, roll: 11.97264619854097, zoom: 0.129580078125 };
 const near = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} ${b}`);
 const plan = (panMoves, { speed = 15, yaws = [0, 60], pitches = [0, 0], fovs, projections, extra = {} } = {}) => planSegments(
   [{ t: 0, camera: 1 }, { t: 12, camera: 2, panSpeed: speed, ...(panMoves ? { panMoves } : {}), ...extra }], yaws, pitches, 14, false, null, fovs, { projections },
@@ -26,37 +25,22 @@ test('every move starts and ends exactly on the cameras, each with its own timin
   near(list.at(-1).pitch, 0);
   near(list.at(-1).roll, 0);
   near(list.at(-1).zoomed, 100);
-  const { turn } = seg.panMoves;
-  near(list[120].yaw, 30 + 12 * turn);
-  near(list[120].pitch, 30 * turn);
+  near(list[120].yaw, 30 + 12);
+  near(list[120].pitch, 30);
   near(list[120].roll, 0);
-  near(list[180].roll, 18 * turn);
+  near(list[180].roll, 18);
   // Half a doubling closer.
   near(Math.tan(list[120].zoomed * Math.PI / 360), Math.tan(50 * Math.PI / 180) / Math.SQRT2);
 });
 
-test('moves a pan has no time for turn less, all along: never faster than 60 degrees a second; zoom is not a turn', () => {
-  for (const opt of [{}, { speed: 40 }, { speed: 5 }, { speed: 30, pitches: [-20, 30] }]) {
-    const seg = plan({ yaw: bump(0), pitch: bump(100), roll: bump(100) }, opt);
-    const list = poses(seg, 4001);
-    const h = seg.dur / 4000;
-    for (let i = 1; i < list.length; i++) {
-      const v = Math.hypot(list[i].unwrapped - list[i - 1].unwrapped, list[i].pitch - list[i - 1].pitch, list[i].roll - list[i - 1].roll) / h;
-      assert.ok(v <= MOVE_SPEED * 1.02, `${JSON.stringify(opt)} ${v}`);
-    }
+test('a move is as far as it is drawn, however short or fast its pan', () => {
+  for (const opt of [{}, { speed: 60 }]) {
+    const list = poses(plan({ yaw: bump(0), pitch: bump(100), roll: bump(80), zoom: bump(60) }, opt));
+    near(list[120].yaw, -30);
+    near(list[120].pitch, 60);
+    near(list[120].roll, 27);
   }
-  assert.equal(fitPanMoves({ pitch: bump(55) }, { yaw: 60, pitch: 0, dur: 4 }).turn, 1);
-  const fast = plan({ pitch: bump(100), zoom: bump(100) }, { speed: 60 });
-  assert.ok(fast.panMoves.turn < 1);
-  near(moveAt(fast.panMoves, 'zoom', 0.5), 1);
-});
-
-test('the same numbers as the web editor (direct360-web pan-moves.test.mjs)', () => {
-  const fit = fitPanMoves({ yaw: bump(0), pitch: bump(100), roll: bump(80), zoom: bump(60) }, { yaw: 60, pitch: 0, roll: 10, dur: 4 });
-  near(fit.turn, GOLDEN.turn);
-  near(moveAt(fit, 'yaw', 0.3), GOLDEN.yaw);
-  near(moveAt(fit, 'roll', 0.3), GOLDEN.roll);
-  near(moveAt(fit, 'zoom', 0.3), GOLDEN.zoom);
+  near(moveAt({ zoom: bump(60) }, 'zoom', 0.5), 0.2);
 });
 
 test('a curve that does not start and end on 50, or never leaves it, is dropped', () => {

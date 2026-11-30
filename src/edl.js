@@ -227,9 +227,6 @@ function curvePoints(raw) {
  */
 export const MOVE_REACH = { yaw: 60, pitch: 60, roll: 45, zoom: 1 };
 export const MOVE_CHANNELS = Object.keys(MOVE_REACH);
-/** The most a pan with moves may turn, degrees a second (or the pan's own fastest, if that is more). */
-export const MOVE_SPEED = 60;
-const MOVE_STEPS = 128;
 const MOVE_REST = 50;
 
 /** `raw` as a pan's moves, or null when it has none. A curve that does not start and end on 50, or never leaves it, is dropped; `free` ('start' or 'end') is an end that may be anywhere. */
@@ -261,7 +258,7 @@ export function sanitizeEffect(raw) {
   return { kind: raw.kind, before, after };
 }
 
-/** What a pan's `moves` (fitPanMoves) add to `channel` at `x` (0..1) of its length. */
+/** What a pan's `moves` add to `channel` at `x` (0..1) of its length. */
 export function moveAt(moves, channel, x) {
   const curve = moves?.[channel];
   if (!curve) return 0;
@@ -271,33 +268,7 @@ export function moveAt(moves, channel, x) {
   while (j < xs.length - 1 && xs[j] <= x) j++;
   const width = xs[j] - xs[j - 1];
   const level = width > 0 ? levels[j - 1] + ((levels[j] - levels[j - 1]) * (x - xs[j - 1])) / width : levels[j];
-  return ((level - MOVE_REST) / MOVE_REST) * MOVE_REACH[channel] * (channel === 'zoom' ? 1 : moves.turn ?? 1);
-}
-
-/**
- * `moves` as a pan `dur` seconds long turning `yaw`, `pitch` and `roll` degrees on the speed curve `panCurve` can do them:
- * `turn` is how much of their turning (yaw, pitch and roll alike, all along) the pan keeps, 1 unless it would turn faster
- * than MOVE_SPEED (or its own fastest). The web editor's fitPanMoves.
- */
-export function fitPanMoves(moves, { yaw, pitch, roll = 0, dur, panCurve = null }) {
-  if (!moves || !(dur > 0)) return null;
-  const h = dur / MOVE_STEPS;
-  const steps = Array.from({ length: MOVE_STEPS }, (_, i) => {
-    const a = i / MOVE_STEPS;
-    const b = (i + 1) / MOVE_STEPS;
-    const p = (panProgress(panCurve, b) - panProgress(panCurve, a)) / h;
-    const add = (channel) => (moveAt({ ...moves, turn: 1 }, channel, b) - moveAt({ ...moves, turn: 1 }, channel, a)) / h;
-    return { vx: yaw * p, vy: pitch * p, vz: roll * p, dx: add('yaw'), dy: add('pitch'), dz: add('roll') };
-  });
-  const limit = Math.max(MOVE_SPEED, ...steps.map((s) => Math.hypot(s.vx, s.vy, s.vz)));
-  let turn = 1;
-  for (const { vx, vy, vz, dx, dy, dz } of steps) {
-    const dd = dx * dx + dy * dy + dz * dz;
-    if (dd < 1e-12) continue;
-    const vd = vx * dx + vy * dy + vz * dz;
-    turn = Math.min(turn, (-vd + Math.sqrt(Math.max(0, vd * vd + dd * (limit * limit - vx * vx - vy * vy - vz * vz)))) / dd);
-  }
-  return { ...moves, turn: Math.max(0, turn) };
+  return ((level - MOVE_REST) / MOVE_REST) * MOVE_REACH[channel];
 }
 
 /** 'left' or 'right' as given, else null (the short way). */
@@ -838,8 +809,7 @@ export function keptPieces(start, end, ranges) {
 }
 
 /**
- * An entry's own move on the kept `piece` of its bar, from `floor` on: { start, end, moves } with its moves as a pan that
- * long can do them, or null when there is none (or no room). `pic` is its camera: a fixed zoom does not move.
+ * An entry's own move on the kept `piece` of its bar, from `floor` on: { start, end, moves }, or null when there is none (or no room). `pic` is its camera: a fixed zoom does not move.
  */
 export function ownMoveOf(raw, side, piece, floor, pic) {
   const own = sanitizeOwnMove(raw, side);
@@ -850,7 +820,7 @@ export function ownMoveOf(raw, side, piece, floor, pic) {
   const moves = { ...turns, ...(zoom && !fixedZoom(pic) ? { zoom } : {}) };
   if (!(dur > 1e-3) || !Object.keys(moves).length) return null;
   const start = side === 'open' ? from : piece.end - dur;
-  return { start, end: start + dur, moves: fitPanMoves(moves, { yaw: 0, pitch: 0, dur }) };
+  return { start, end: start + dur, moves };
 }
 
 /**
@@ -995,9 +965,7 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     // Moves are a plain pan's: a transition's path is its own. A picture whose zoom is fixed has no zoom to move.
     const { zoom: zoomMove, ...turnMoves } = (pan > 0 && !kind && sanitizePanMoves(entry.panMoves)) || {};
     const ownMoves = { ...turnMoves, ...(zoomMove && !fixedZoom(cur) ? { zoom: zoomMove } : {}) };
-    const panMoves = Object.keys(ownMoves).length
-      ? fitPanMoves(ownMoves, { yaw: panYawDelta(cur.yaw, to.yaw, panDirection), pitch: to.pitch - cur.pitch, roll: normalizeAngle(to.roll - cur.roll), dur: pan, panCurve })
-      : null;
+    const panMoves = Object.keys(ownMoves).length ? ownMoves : null;
     bar(holdEnd, !(pan > 0));
     if (entry && pan > 0) {
       segments.push({
@@ -1065,7 +1033,7 @@ export function chunkMinSeconds(clipDuration, cores, env = process.env) {
  * Yaw, pitch, roll and fov on the same ease the per-frame pan uses.
  * `unwrapped` does not fold at ±180. Roll takes the short way round like yaw.
  * `extra` carries the other two channels: {fromRoll, toRoll, fromFov, toFov};
- * left out they stay at 0° and the default fov. Its `moves` (fitPanMoves) add to yaw, pitch, roll and zoom on the way; with a
+ * left out they stay at 0° and the default fov. Its `moves` add to yaw, pitch, roll and zoom on the way; with a
  * zoom, `zoomed` is the fov they make of `fov` in `extra.projection` (null without one).
  */
 export function panPose(fromYaw, toYaw, fromPitch, toPitch, index, panFrames, extra = {}) {
