@@ -14,21 +14,20 @@ import { TRANSITION_REACH, bendFrame, slerpDirection, transitionDirection, trans
 import { CAMERAS, FRAMES, PS, SAME_AIM, transitionCases } from './fixtures/transition-cases.mjs';
 
 // ---------------------------------------------------------------- planning
-test('transitions: a pan between the same picture, blend (a fade) between any two cameras, planet between flat and planet', () => {
-  assert.deepEqual(PAN_KINDS, ['blend', 'planet']);
+test('transitions: a pan between the same picture, planet between flat and planet, nothing between others', () => {
+  assert.deepEqual(PAN_KINDS, ['planet']);
   const flat = { projection: 'flat', fov: 100 };
-  assert.deepEqual(transitionKinds(flat, { projection: 'flat', fov: 80 }), ['pan', 'blend']);
-  assert.deepEqual(transitionKinds(flat, { projection: 'planet', fov: 260 }), ['blend', 'planet']);
-  assert.deepEqual(transitionKinds({ projection: 'planet', fov: 260 }, flat), ['blend', 'planet']);
-  assert.deepEqual(transitionKinds(flat, { projection: 'fisheye', fov: 160 }), ['blend']);
-  assert.deepEqual(transitionKinds({ projection: 'pannini', fov: 140 }, { projection: 'pannini', fov: 160 }), ['blend']);
-  assert.deepEqual(transitionKinds({ projection: 'pannini', fov: 140 }, { projection: 'pannini', fov: 140 }), ['pan', 'blend']);
-  assert.deepEqual(transitionKinds(flat, { projection: 'flat', fov: 100, bulge: { top: 0.5 } }), ['blend']);
+  assert.deepEqual(transitionKinds(flat, { projection: 'flat', fov: 80 }), ['pan']);
+  assert.deepEqual(transitionKinds(flat, { projection: 'planet', fov: 260 }), ['planet']);
+  assert.deepEqual(transitionKinds({ projection: 'planet', fov: 260 }, flat), ['planet']);
+  assert.deepEqual(transitionKinds(flat, { projection: 'fisheye', fov: 160 }), []);
+  assert.deepEqual(transitionKinds({ projection: 'pannini', fov: 140 }, { projection: 'pannini', fov: 160 }), []);
+  assert.deepEqual(transitionKinds({ projection: 'pannini', fov: 140 }, { projection: 'pannini', fov: 140 }), ['pan']);
+  assert.deepEqual(transitionKinds(flat, { projection: 'flat', fov: 100, bulge: { top: 0.5 } }), []);
 });
 
-test('the new picture fades in along the pan for blend; planet fades only at its flat end, softly at both ends', () => {
+test('planet fades only at its flat end, softly at both ends', () => {
   const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-12, `${a} vs ${b}`);
-  assert.equal(transitionWeight('blend', 'flat', 0.3), 0.3);
   assert.equal(transitionWeight('planet', 'flat', 0), 0);
   near(transitionWeight('planet', 'flat', PLANET_FADE / 2), 0.5);
   near(transitionWeight('planet', 'flat', PLANET_FADE / 4), 0.15625); // smoothstep: x²(3 − 2x) at x ¼
@@ -58,8 +57,8 @@ test('the bend: a point slides along the sphere by the weight; a round picture h
 });
 
 test('an edit list keeps a transition kind only with a pan speed', () => {
-  assert.deepEqual(sanitizeEdl([{ t: 0, camera: 1 }, { t: 2, camera: 2, panSpeed: 20, panKind: 'planet' }, { t: 4, camera: 1, panKind: 'blend' }, { t: 6, camera: 2, panSpeed: 20, panKind: 'warp' }], 2), [
-    { t: 0, camera: 1 }, { t: 2, camera: 2, panSpeed: 20, panKind: 'planet' }, { t: 4, camera: 1 }, { t: 6, camera: 2, panSpeed: 20 },
+  assert.deepEqual(sanitizeEdl([{ t: 0, camera: 1 }, { t: 2, camera: 2, panSpeed: 20, panKind: 'planet' }, { t: 4, camera: 1, panSpeed: 20, effect: { kind: 'wipe', before: 1, after: 0 } }, { t: 6, camera: 2, panSpeed: 20, panKind: 'warp' }], 2), [
+    { t: 0, camera: 1 }, { t: 2, camera: 2, panSpeed: 20, panKind: 'planet' }, { t: 4, camera: 1, effect: { kind: 'wipe', before: 1, after: 0 } }, { t: 6, camera: 2, panSpeed: 20 },
   ]);
 });
 
@@ -74,10 +73,10 @@ test('between two pictures: a plain pan is a cut, a transition the pair allows i
   assert.equal(segs[1].fromFov, 100);
   assert.equal(segs[1].toFov, 260);
   assert.equal(segs[2].projection, 'planet');
-  // Planet is only between flat and planet: fisheye to planet stays a cut with it, and fades.
-  const fish = (kind) => planSegments([{ t: 0, camera: 1 }, { t: 3, camera: 2, panSpeed: 30, panKind: kind }], [0, 30], [0, -90], 6, false, null, [160, 260], { projections: ['fisheye', 'planet'] });
-  assert.deepEqual(fish('planet').map((x) => x.type), ['hold', 'hold']);
-  assert.deepEqual(fish('blend').map((x) => [x.start, x.start + x.dur, x.fade?.side ?? null]), [[0, 2, null], [2, 3, 'over'], [3, 6, null]]);
+  // Planet is only between flat and planet: fisheye to planet stays a cut with it, and an effect joins them.
+  const fish = (over) => planSegments([{ t: 0, camera: 1 }, { t: 3, camera: 2, ...over }], [0, 30], [0, -90], 6, false, null, [160, 260], { projections: ['fisheye', 'planet'] });
+  assert.deepEqual(fish({ panSpeed: 30, panKind: 'planet' }).map((x) => x.type), ['hold', 'hold']);
+  assert.deepEqual(fish({ effect: { kind: 'blend', before: 1, after: 0.5 } }).map((x) => [x.start, x.start + x.dur, x.fade?.side ?? null]), [[0, 2, null], [2, 3.5, 'over'], [3.5, 6, null]]);
 });
 
 // ---------------------------------------------------------------- the web editor's transitions
@@ -210,7 +209,7 @@ const MOVES = [];
 for (let a = 1; a <= NAMES.length; a++) {
   for (let b = 1; b <= NAMES.length; b++) {
     if (a === b) continue;
-    for (const kind of transitionKinds(pictureOf(RIG, a), pictureOf(RIG, b)).filter((k) => k !== 'blend')) MOVES.push({ a, b, kind, label: `${NAMES[a - 1]} → ${NAMES[b - 1]} (${kind})` });
+    for (const kind of transitionKinds(pictureOf(RIG, a), pictureOf(RIG, b))) MOVES.push({ a, b, kind, label: `${NAMES[a - 1]} → ${NAMES[b - 1]} (${kind})` });
   }
 }
 const measured = new Map();
@@ -252,7 +251,7 @@ test('a transition takes time even between two cameras aimed the same way at the
   const bad = [];
   for (const [pa, pb] of SAME_AIM) {
     const rig = camerasOf([[pa, 150, 30, 0, {}], [pb, 150, 30, 0, {}]]);
-    for (const kind of transitionKinds(pictureOf(rig, 1), pictureOf(rig, 2)).filter((k) => k !== 'blend')) {
+    for (const kind of transitionKinds(pictureOf(rig, 1), pictureOf(rig, 2))) {
       const m = measure(rig, 1, 2, kind, FRAMES.landscape);
       if (!m || m.len < 0.5) bad.push(`${pa} → ${pb} (${kind}): ${m ? `${m.len.toFixed(2)}s` : 'an instant cut'}`);
     }

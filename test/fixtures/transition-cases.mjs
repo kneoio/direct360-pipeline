@@ -1,6 +1,6 @@
 /**
  * The transitions both the web editor and the render are measured on: every pair of the six camera kinds each way
- * with each move it offers (a blend is a fade: nothing moves), in a landscape and a portrait frame, plus cameras aimed the same way. `lens` and
+ * with each move it offers, in a landscape and a portrait frame, plus cameras aimed the same way. `lens` and
  * `plan` are the web editor's modules (src/editor/lens.js, plan.js); the result is what its live view draws: each
  * picture's frame zoom and the new picture's weight at a few points of the move, and how long the move lasts.
  */
@@ -34,7 +34,7 @@ export function transitionCases(lens, plan) {
   for (let a = 1; a <= names.length; a++) {
     for (let b = 1; b <= names.length; b++) {
       if (a === b) continue;
-      for (const kind of plan.transitionKinds(plan.pictureOf(cfg, a), plan.pictureOf(cfg, b)).filter((k) => k !== 'blend')) {
+      for (const kind of plan.transitionKinds(plan.pictureOf(cfg, a), plan.pictureOf(cfg, b))) {
         const pan = plan.cutMotion(edlOf(a, b, kind), cfg, 60).find((s) => s.type === 'pan');
         const from = plan.pictureOf(cfg, a);
         const to = plan.pictureOf(cfg, b);
@@ -52,7 +52,7 @@ export function transitionCases(lens, plan) {
   const same = [];
   for (const [pa, pb] of SAME_AIM) {
     const c = cfgOf([[pa, 150, 30, 0, {}], [pb, 150, 30, 0, {}]]);
-    for (const kind of plan.transitionKinds(plan.pictureOf(c, 1), plan.pictureOf(c, 2)).filter((k) => k !== 'blend')) {
+    for (const kind of plan.transitionKinds(plan.pictureOf(c, 1), plan.pictureOf(c, 2))) {
       const pan = plan.cutMotion(edlOf(1, 2, kind), c, 60).find((s) => s.type === 'pan');
       same.push({ from: pa, to: pb, kind, len: pan ? pan.end - pan.start : 0 });
     }

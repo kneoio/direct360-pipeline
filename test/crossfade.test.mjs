@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CROSSFADE_DEG, cameraTimeline, keptFrameRanges, planChunks, planSegments, renderFromEdl, skipBefore } from '../src/edl.js';
+import { cameraTimeline, keptFrameRanges, planChunks, planSegments, renderFromEdl, skipBefore } from '../src/edl.js';
 
 const RANGES = [{ start: 0, end: 2 }, { start: 4, end: 6 }];
 const plan = (edl, ranges = RANGES, duration = 6, opts = {}) => planSegments(edl, [0, 60], [0, 0], duration, false, null, null, { withCameras: true, ranges, ...opts });
@@ -20,7 +20,7 @@ test('skipBefore: the kept ranges on both sides of the skip right before a cut',
   assert.equal(skipBefore(2, [{ start: 0, end: 2 }, { start: 2, end: 6 }]), null, 'kept pieces that touch');
 });
 
-test('after a skip a pan or a planet is a cut, blend is a crossfade over both sides of the join', () => {
+test('after a skip a pan or a planet is a cut, an effect goes over both sides of the join', () => {
   for (const kind of [undefined, 'planet']) {
     const segs = plan(cut({ panSpeed: 30, panKind: kind }));
     assert.ok(segs.every((s) => s.type === 'hold' && !s.fade), `${kind}`);
@@ -29,8 +29,7 @@ test('after a skip a pan or a planet is a cut, blend is a crossfade over both si
   assert.ok(planet.every((s) => s.type === 'hold' && !s.fade));
   // The same two cameras with nothing skipped: a pan, as always.
   assert.ok(plan(cut({ panSpeed: 30 }), null).some((s) => s.type === 'pan'));
-  const segs = plan(cut({ panSpeed: 30, panKind: 'blend' }));
-  assert.equal(CROSSFADE_DEG / 30, 1, 'a second, half on each side');
+  const segs = plan(cut({ effect: { kind: 'blend', before: 0.5, after: 0.5 } }));
   assert.deepEqual(segs.map((s) => [s.start, s.start + s.dur, s.camera, s.fade?.side ?? null]), [
     [0, 1.5, 1, null], [1.5, 2, 1, 'out'], [2, 4, 1, null], [4, 4.5, 2, 'in'], [4.5, 6, 2, null],
   ]);
@@ -38,21 +37,24 @@ test('after a skip a pan or a planet is a cut, blend is a crossfade over both si
   assert.equal(segs[1].fade.view.yaw, 60);
   assert.equal(segs[3].fade.at, 2);
   assert.equal(segs[3].fade.view.yaw, 0);
-  const text = cameraTimeline({ edl: cut({ panSpeed: 30, panKind: 'blend' }), cameras: [0, 60], pitches: [0, 0], duration: 6, ranges: RANGES });
+  const text = cameraTimeline({ edl: cut({ effect: { kind: 'blend', before: 0.5, after: 0.5 } }), cameras: [0, 60], pitches: [0, 0], duration: 6, ranges: RANGES });
   assert.ok(!text.some((s) => s.pan));
 });
 
-test('a crossfade takes only what is there: the old shot back to its start, half of the new one', () => {
-  const sideOf = (segs, side) => segs.find((s) => s.fade?.side === side).dur;
-  const slow = cut({ panSpeed: 5, panKind: 'blend' });
-  assert.equal(sideOf(plan(slow), 'out'), 1, 'half of the 2 s after it');
-  assert.equal(sideOf(plan(slow, [{ start: 1.5, end: 2 }, { start: 4, end: 6 }]), 'out'), 0.5, 'the kept piece before it');
-  const twice = plan([...slow, { t: 8, camera: 1, panSpeed: 5, panKind: 'blend' }], [...RANGES, { start: 8, end: 12 }], 12);
-  assert.deepEqual(twice.filter((s) => s.fade).map((s) => [s.start, s.dur]), [[1, 1], [4, 1], [5, 1], [8, 1]], 'two in a row never overlap');
-  for (let i = 1; i < twice.length; i++) assert.equal(twice[i].start, twice[i - 1].start + twice[i - 1].dur);
+test('an effect over a skip takes only what is there: the old shot back to its start, the new one to its end', () => {
+  const ends = (segs) => segs.filter((s) => s.fade).map((s) => [s.start, s.dur]);
+  const long = cut({ effect: { kind: 'wipe', before: 3, after: 3 } });
+  assert.deepEqual(ends(plan(long)), [[0, 2], [4, 2]]);
+  assert.deepEqual(ends(plan(long, [{ start: 1.5, end: 2 }, { start: 4, end: 6 }])), [[1.5, 0.5], [4, 2]], 'the kept piece before it');
+  const lop = plan(cut({ effect: { kind: 'black', before: 0.5, after: 1.5 } })).filter((s) => s.fade).map((s) => s.fade);
+  assert.deepEqual(lop.map((f) => [f.side, f.kind, f.x0, f.x1]), [['out', 'black', 0, 0.25], ['in', 'black', 0.25, 1]], 'as long on each side as it is set');
+  const twice = plan([...long, { t: 8, camera: 1, effect: { kind: 'blend', before: 3, after: 1 } }], [...RANGES, { start: 8, end: 12 }], 12);
+  assert.deepEqual(ends(twice), [[0, 2], [4, 2], [8, 1]], 'two in a row never overlap: the first has the room');
+  for (let i = 1; i < twice.length; i++) assert.ok(Math.abs(twice[i].start - twice[i - 1].start - twice[i - 1].dur) < 1e-9);
   // A cut inside the skip (the editor folds those away): its camera never shows before the join, so it is a cut.
-  const crowded = plan([{ t: 0, camera: 1 }, { t: 3, camera: 2, panSpeed: 30, panKind: 'blend' }, { t: 4, camera: 1, panSpeed: 30, panKind: 'blend' }]);
-  assert.ok(crowded.every((s) => !s.fade));
+  const effect = { kind: 'blend', before: 0.5, after: 0.5 };
+  const crowded = plan([{ t: 0, camera: 1 }, { t: 3, camera: 2, effect }, { t: 4, camera: 1, effect }]);
+  for (let i = 1; i < crowded.length; i++) assert.ok(Math.abs(crowded[i].start - crowded[i - 1].start - crowded[i - 1].dur) < 1e-9);
 });
 
 test('the chunks of a crossfade end on the frame the skip starts at, whatever the frame rate', () => {
@@ -60,7 +62,7 @@ test('the chunks of a crossfade end on the frame the skip starts at, whatever th
     for (const join of [2, 10.25, 7.37, 12.45]) {
       const ranges = [{ start: 0, end: join }, { start: join + 5.13, end: join + 20 }];
       const total = Math.round((join + 20) * fps);
-      const segs = planSegments([{ t: 0, camera: 1 }, { t: join + 5.13, camera: 2, panSpeed: 17, panKind: 'blend' }], [0, 60], [0, 0], join + 20, false, null, null, { ranges });
+      const segs = planSegments([{ t: 0, camera: 1 }, { t: join + 5.13, camera: 2, effect: { kind: 'blend', before: 0.9, after: 0.7 } }], [0, 60], [0, 0], join + 20, false, null, null, { ranges });
       const kept = keptFrameRanges(ranges, fps, total);
       const chunks = planChunks(segs, { totalFrames: total, fps, chunkSeconds: 0.4, ranges: kept });
       const out = chunks.filter((c) => c.fade?.side === 'out');
@@ -113,7 +115,7 @@ for (const [label, extra] of [
     process.env.D360_RENDER_PRESET = 'ultrafast';
     try {
       const out = path.join(dir, 'out.mp4');
-      await renderFromEdl(makeSource(dir), out, cut({ panSpeed: 30, panKind: 'blend' }), { ...BASE, ...extra });
+      await renderFromEdl(makeSource(dir), out, cut({ effect: { kind: 'blend', before: 0.5, after: 0.5 } }), { ...BASE, ...extra });
       const frames = colours(out);
       assert.equal(frames.length, 120);
       const pure = { red: frames[10], blue: frames[110] };
@@ -153,7 +155,7 @@ test('the still of each side is its camera\'s own picture, stabilized or not', {
       };
       const one = (await render('one', [{ t: 0, camera: 1 }]))(5);
       const two = (await render('two', [{ t: 0, camera: 2 }]))(5);
-      const out = await render('fade', [{ t: 0, camera: 1 }, { t: 2, camera: 2, panSpeed: 30, panKind: 'blend' }], { ranges: [{ start: 0, end: 1 }, { start: 2, end: 3 }] });
+      const out = await render('fade', [{ t: 0, camera: 1 }, { t: 2, camera: 2, effect: { kind: 'blend', before: 0.5, after: 0.5 } }], { ranges: [{ start: 0, end: 1 }, { start: 2, end: 3 }] });
       for (const n of [22, 29, 30, 37]) {
         const w = (n - 15 + 0.5) / 30;
         let se = 0;
@@ -166,3 +168,29 @@ test('the still of each side is its camera\'s own picture, stabilized or not', {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const kind of ['black', 'wipe']) {
+  for (const [label, extra] of [['plain', {}], ['in short chunks, stabilized', { chunkSeconds: 0.2, stabilization: STILL }]]) {
+    test(`${kind} over a skip ${label}: longer after it than before, nothing skipped shows`, { timeout: 300000 }, async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'd360-over-skip-'));
+      try {
+        const out = path.join(dir, 'out.mp4');
+        await renderFromEdl(makeSource(dir), out, cut({ effect: { kind, before: 0.5, after: 1 } }), { ...BASE, ...extra });
+        const frames = colours(out);
+        assert.equal(frames.length, 120);
+        const pure = { red: frames[10], blue: frames[110] };
+        frames.forEach(([red, g, b], n) => {
+          // Frames 45 to 89; the middle quarter of the picture is measured, where a wipe's line crosses from 3/8 to 5/8.
+          const x = n < 45 ? 0 : n >= 90 ? 1 : (n - 45 + 0.5) / 45;
+          const w = Math.min(1, Math.max(0, (x - 0.375) / 0.25));
+          const [a, c] = kind === 'wipe' ? [1 - w, w] : x < 0.5 ? [1 - 2 * x, 0] : [0, 2 * x - 1];
+          assert.ok(g < 30, `frame ${n} shows the skipped green: ${g}`);
+          assert.ok(Math.abs(red - pure.red[0] * a) < 24, `frame ${n}: red ${red}, ${a} of ${pure.red[0]}`);
+          assert.ok(Math.abs(b - pure.blue[2] * c) < 24, `frame ${n}: blue ${b}, ${c} of ${pure.blue[2]}`);
+        });
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+}

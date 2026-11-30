@@ -23,12 +23,17 @@
  *
  * Between two cameras of a different picture (projection, pannini zoom or shape) a plain pan is a cut, see below. An
  * entry with panSpeed may then ask for a transition instead: `planet` (`panKind`, flat to little planet or back) moves in
- * the planet projection, tilting and widening, with only a short fade at the flat end. Any pair, alike or not, may ask
- * for `blend`: neither camera turns, the old one's picture fades into the new one's while both play (CROSSFADE_DEG).
- * `transitionKinds` says which a switch allows.
+ * the planet projection, tilting and widening, with only a short fade at the flat end. `transitionKinds` says which a
+ * switch allows.
+ *
+ * Instead of a pan an entry may have an `effect` ({ kind, before, after }, see EFFECTS): over any two cameras, alike or
+ * not, neither turns, and the picture goes from one to the other from `before` seconds before the cut to `after` after it.
  *
  * A switch right after a skip joins two moments of the footage, so nothing can turn from one to the other: a pan or a
- * planet there is a cut, and `blend` (with panSpeed, any two pictures) is a crossfade of the two shots (CROSSFADE_DEG).
+ * planet there is a cut, an `effect` joins the two shots.
+ *
+ * A bar whose start or end is no transition may move on its own there: `openMove` starts anywhere and settles on its
+ * camera, `closeMove` starts on its camera and ends anywhere ({ dur, moves }, see ownMoveOf).
  *
  * An entry may carry its own camera settings, `view`: any of `yaw`, `pitch`, `roll`, `fov`, `projection`, `bulge`. They
  * replace the footage's layout for that camera from that entry on, until the next entry; what `view` leaves out is
@@ -227,23 +232,42 @@ export const MOVE_SPEED = 60;
 const MOVE_STEPS = 128;
 const MOVE_REST = 50;
 
-/** `raw` as a pan's moves, or null when it has none. A curve that does not start and end on 50, or never leaves it, is dropped. */
-export function sanitizePanMoves(raw) {
+/** `raw` as a pan's moves, or null when it has none. A curve that does not start and end on 50, or never leaves it, is dropped; `free` ('start' or 'end') is an end that may be anywhere. */
+export function sanitizePanMoves(raw, free = null) {
   const moves = {};
   for (const channel of MOVE_CHANNELS) {
     const curve = curvePoints(raw?.[channel]);
-    if (!curve || curve[0].level !== MOVE_REST || curve.at(-1).level !== MOVE_REST) continue;
+    if (!curve || (free !== 'start' && curve[0].level !== MOVE_REST) || (free !== 'end' && curve.at(-1).level !== MOVE_REST)) continue;
     if (curve.some((p) => p.level !== MOVE_REST || p.slope)) moves[channel] = curve;
   }
   return Object.keys(moves).length ? moves : null;
 }
 
+/** `raw` as a bar's opening move (`side` 'open': it starts anywhere) or closing one ('close': it ends anywhere): { dur, moves? }, or null. */
+export function sanitizeOwnMove(raw, side) {
+  const dur = Number(raw?.dur);
+  if (!Number.isFinite(dur) || !(dur > 0)) return null;
+  const moves = sanitizePanMoves(raw.moves, side === 'open' ? 'start' : 'end');
+  return { dur, ...(moves ? { moves } : {}) };
+}
+
+/** The effects that join two cameras: the new one's picture fades in over the old one's, through black, or wipes over it from the left. */
+export const EFFECTS = ['blend', 'black', 'wipe'];
+
+/** `raw` as an effect: how many seconds it reaches before and after its cut, or null. */
+export function sanitizeEffect(raw) {
+  const [before, after] = [Number(raw?.before), Number(raw?.after)];
+  if (!EFFECTS.includes(raw?.kind) || ![before, after].every((n) => Number.isFinite(n) && n >= 0) || !(before + after > 0)) return null;
+  return { kind: raw.kind, before, after };
+}
+
 /** What a pan's `moves` (fitPanMoves) add to `channel` at `x` (0..1) of its length. */
 export function moveAt(moves, channel, x) {
   const curve = moves?.[channel];
-  if (!curve || x <= 0 || x >= 1) return 0;
+  if (!curve) return 0;
   const { xs, levels } = curveTable(curve);
   let j = 1;
+  x = Math.min(1, Math.max(0, x));
   while (j < xs.length - 1 && xs[j] <= x) j++;
   const width = xs[j] - xs[j - 1];
   const level = width > 0 ? levels[j - 1] + ((levels[j] - levels[j - 1]) * (x - xs[j - 1])) / width : levels[j];
@@ -282,11 +306,11 @@ export function sanitizePanDirection(raw) {
 }
 
 /** The transitions a switch between two different pictures can ask for (`panKind`). */
-export const PAN_KINDS = ['blend', 'planet'];
+export const PAN_KINDS = ['planet'];
 /** Part of a planet transition (at its flat end) that fades between the flat and the planet picture. */
 export const PLANET_FADE = 0.25;
 
-/** 'blend' or 'planet' as given, else null (a plain pan). */
+/** 'planet' as given, else null (a plain pan). */
 export function sanitizePanKind(raw) {
   return PAN_KINDS.includes(raw) ? raw : null;
 }
@@ -306,13 +330,13 @@ export function fixedZoom(pic) {
 }
 
 /**
- * How a switch from pose `a` to pose `b` (each {projection, fov, bulge}) can move: 'blend' (a fade) always, 'pan' between
- * the same picture, 'planet' between a flat camera and a little planet.
+ * How a switch from pose `a` to pose `b` (each {projection, fov, bulge}) can move: ['pan'] between the same picture,
+ * ['planet'] between a flat camera and a little planet, else not at all (an effect joins any two).
  */
 export function transitionKinds(a, b) {
-  if (samePicture(a, b)) return ['pan', 'blend'];
+  if (samePicture(a, b)) return ['pan'];
   const pair = [projectionOf(a.projection), projectionOf(b.projection)].sort().join('-');
-  return pair === 'flat-planet' ? ['blend', 'planet'] : ['blend'];
+  return pair === 'flat-planet' ? ['planet'] : [];
 }
 
 /** The fewest degrees a transition between two pictures counts as, so it lasts even between cameras aimed the same way. */
@@ -322,7 +346,7 @@ export const TRANSITION_MIN = 45;
 const smooth = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
 
 /**
- * How much of the new picture a transition shows at progress `p` (0..1 on the pan's ease): all along for blend; planet
+ * How much of the new picture a transition shows at progress `p` (0..1 on the pan's ease): planet
  * fades in its flat part, softly at both ends (the web editor's plan.js transitionWeight).
  */
 export function transitionWeight(kind, fromProjection, p) {
@@ -732,8 +756,14 @@ export function sanitizeEdl(edl, cameraCount) {
     if (!Number.isInteger(camera) || camera < 1) continue;
     if (cameraCount != null && camera > cameraCount) continue;
     const entry = { t, camera };
+    for (const side of ['open', 'close']) {
+      const own = sanitizeOwnMove(raw?.[`${side}Move`], side);
+      if (own) entry[`${side}Move`] = own;
+    }
     const pan = Number(raw?.panSpeed);
-    if (Number.isFinite(pan) && pan > 0) {
+    const effect = sanitizeEffect(raw?.effect);
+    if (effect) entry.effect = effect;
+    else if (Number.isFinite(pan) && pan > 0) {
       entry.panSpeed = pan;
       const curve = sanitizePanCurve(raw?.panCurve);
       if (curve) entry.panCurve = curve;
@@ -787,9 +817,6 @@ function aimDistance(yawA, pitchA, yawB, pitchB, rollA = 0, rollB = 0, fovA = FO
   return Math.hypot(Math.abs(panYawDelta(yawA, yawB, direction)), pitchB - pitchA, angularDistance(rollA, rollB), fovB - fovA);
 }
 
-/** A fade lasts this many degrees over its entry's panSpeed: 2 s at 15 degrees a second, up to its cut (right after a skip half of it each side of the join). */
-export const CROSSFADE_DEG = 30;
-
 /**
  * The skip right before a cut at `t`, given the kept `ranges` ({ start, end } in source seconds; null: all of it), or
  * null when the moment just before `t` is kept: `before` is the kept range the output shows up to the skip, `after` the
@@ -804,13 +831,56 @@ export function skipBefore(t, ranges) {
   return { before, after };
 }
 
+/** The kept parts of [start, end] in `ranges` (null: all of it). */
+export function keptPieces(start, end, ranges) {
+  if (!Array.isArray(ranges) || !ranges.length) return end > start ? [{ start, end }] : [];
+  return ranges.map((r) => ({ start: Math.max(start, r.start), end: Math.min(end, r.end) })).filter((p) => p.end - p.start > 1e-3).sort((a, b) => a.start - b.start);
+}
+
 /**
- * `ranges` (the kept stretches, as the render keeps them) say which cuts come right after a skip. There a move is a cut,
- * or with `blend` a crossfade: two holds with a `fade`, up to the skip and from its end, each half of the crossfade. In
- * the first the old camera plays and the new shot's first frame fades in over it, in the second the new camera plays and
- * the old shot's last frame fades out, so the output keeps its length and its sound, and nothing skipped is shown. Each
- * half takes at most what its side has: the old shot back to its own start, half of the new one.
- * Any other `blend` is one hold of the old camera up to the cut, with a `fade` (side 'over') of the new one over it.
+ * An entry's own move on the kept `piece` of its bar, from `floor` on: { start, end, moves } with its moves as a pan that
+ * long can do them, or null when there is none (or no room). `pic` is its camera: a fixed zoom does not move.
+ */
+export function ownMoveOf(raw, side, piece, floor, pic) {
+  const own = sanitizeOwnMove(raw, side);
+  if (!own?.moves || !piece) return null;
+  const from = Math.max(piece.start, floor);
+  const dur = Math.min(own.dur, piece.end - from);
+  const { zoom, ...turns } = own.moves;
+  const moves = { ...turns, ...(zoom && !fixedZoom(pic) ? { zoom } : {}) };
+  if (!(dur > 1e-3) || !Object.keys(moves).length) return null;
+  const start = side === 'open' ? from : piece.end - dur;
+  return { start, end: start + dur, moves: fitPanMoves(moves, { yaw: 0, pitch: 0, dur }) };
+}
+
+/**
+ * The stretch of the effect into cut `entry`: it leaves the old shot at `join` and goes on in the new one at `resume` (the
+ * cut, or both sides of the skip right before it), `before` seconds in the one and `after` in the other, as much as they
+ * have: the old shot back to `floor`, the new one to its end (`next`: the cut after it). Null when there is none.
+ */
+export function effectAt(entry, floor, next, ranges) {
+  const effect = sanitizeEffect(entry?.effect);
+  if (!effect) return null;
+  const skip = skipBefore(entry.t, ranges);
+  if (skip && !(skip.before && skip.after)) return null;
+  const join = skip ? skip.before.end : entry.t;
+  const resume = skip ? skip.after.start : entry.t;
+  const lo = Math.max(floor, skip ? skip.before.start : keptPieces(0, join, ranges).at(-1)?.start ?? 0);
+  const hi = skip ? Math.min(next, skip.after.end) : keptPieces(resume, next, ranges)[0]?.end ?? next;
+  if (join < lo - 1e-3 || hi < resume) return null;
+  const before = Math.max(0, Math.min(effect.before, join - lo));
+  const after = Math.max(0, Math.min(effect.after, hi - resume));
+  return before + after > 1e-3 ? { kind: effect.kind, join, resume, before, after, skipped: Boolean(skip) } : null;
+}
+
+/**
+ * `ranges` (the kept stretches, as the render keeps them) say which cuts come right after a skip. There a move is a cut.
+ * An entry's `effect` (effectAt) is a hold of the old camera with a `fade` (side 'over') of the new one, playing too, over
+ * it; right after a skip two holds, up to the skip ('out': the old camera plays, the other shot is its first frame) and
+ * from its end ('in': the new camera plays, the other shot is the old one's last frame), so the output keeps its length
+ * and its sound, and nothing skipped is shown. `x0` and `x1` say which part of the effect a hold is.
+ * A bar's own moves (ownMoveOf) are pans from its camera to itself, `own` 'open' or 'close': at its start unless a
+ * transition led into it, at its end unless one leads out.
  */
 export function planSegments(edl, cameras, pitches, duration, flat = false, rolls = null, fovs = null, { withCameras = false, projections = null, bulges = null, ranges = null } = {}) {
   if (flat) {
@@ -840,54 +910,74 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
       bulge: bulgeAt(index),
     };
   };
+  const hold = (start, end, pose, fade = null) => {
+    if (end - start <= 1e-9) return;
+    segments.push({
+      type: 'hold', start, dur: end - start, ...(fade ? { end } : {}), yaw: pose.yaw, pitch: pose.pitch, roll: pose.roll, fov: pose.fov, projection: pose.projection,
+      ...(hasBulge(pose.bulge) ? { bulge: pose.bulge } : {}),
+      ...(withCameras ? { camera: pose.index + 1 } : {}),
+      ...(fade ? { fade } : {}),
+    });
+  };
+  const move = (own, side, pose) => segments.push({
+    type: 'pan', own: side, start: own.start, dur: own.end - own.start, fromYaw: pose.yaw, toYaw: pose.yaw, fromPitch: pose.pitch, toPitch: pose.pitch,
+    fromRoll: pose.roll, toRoll: pose.roll, fromFov: pose.fov, toFov: pose.fov, projection: pose.projection,
+    ...(hasBulge(pose.bulge) ? { bulge: pose.bulge } : {}),
+    panMoves: own.moves,
+    ...(withCameras ? { camera: pose.index + 1 } : {}),
+  });
+  const view = ({ yaw, pitch, roll, fov, projection, bulge }) => ({ yaw, pitch, roll, fov, projection, bulge: hasBulge(bulge) ? bulge : null });
   let cur = poseOf(edl[0]);
+  // A transition led into the bar: it has no opening move.
+  let entered = false;
   for (let i = 1; i <= edl.length; i++) {
     const entry = edl[i]; // undefined on the final pass — that's the trailing hold to `duration`
     const nextT = entry ? entry.t : duration;
     const to = entry ? poseOf(entry) : null;
+    const pieces = keptPieces(i === 1 ? 0 : edl[i - 1].t, nextT, ranges);
+    const open = entered ? null : ownMoveOf(edl[i - 1].openMove, 'open', pieces[0], cursor, cur);
+    const floor = open ? open.end : cursor;
+    // The bar's camera from the cursor to `end`, with its own moves; a transition leads out of it unless `close`.
+    const bar = (end, close) => {
+      let at = cursor;
+      if (open) {
+        hold(at, open.start, cur);
+        move(open, 'open', cur);
+        at = open.end;
+      }
+      const last = close ? ownMoveOf(edl[i - 1].closeMove, 'close', pieces.at(-1), at, cur) : null;
+      if (last) {
+        hold(at, last.start, cur);
+        move(last, 'close', cur);
+        at = last.end;
+      }
+      hold(at, end, cur);
+      cursor = end;
+    };
     // v360's output cannot change while it runs, and pannini has no runtime zoom: those moves are cuts, unless the
     // entry asks for a transition this pair allows. The warp of a bowed frame is fixed too.
     const skip = entry ? skipBefore(entry.t, ranges) : null;
-    const fades = entry?.panSpeed > 0 && sanitizePanKind(entry.panKind) === 'blend';
-    const hold = (start, end, pose, fade = null) => {
-      if (end <= start) return;
-      segments.push({
-        type: 'hold', start, dur: end - start, end, yaw: pose.yaw, pitch: pose.pitch, roll: pose.roll, fov: pose.fov, projection: pose.projection,
-        ...(hasBulge(pose.bulge) ? { bulge: pose.bulge } : {}),
-        ...(withCameras ? { camera: pose.index + 1 } : {}),
-        ...(fade ? { fade } : {}),
-      });
-    };
-    const view = ({ yaw, pitch, roll, fov, projection, bulge }) => ({ yaw, pitch, roll, fov, projection, bulge: hasBulge(bulge) ? bulge : null });
-    if (fades && !skip) {
-      const dur = Math.min(CROSSFADE_DEG / entry.panSpeed, nextT - cursor);
-      if (dur > SAME) {
-        hold(cursor, nextT - dur, cur);
-        hold(nextT - dur, nextT, cur, { side: 'over', view: view(to) });
-        cursor = nextT;
-        cur = to;
-        continue;
-      }
-    }
-    if (fades && skip?.before && skip.after) {
-      const join = skip.before.end;
-      const resume = skip.after.start;
-      const next = Math.min(edl[i + 1]?.t ?? duration, skip.after.end, duration);
-      const half = Math.min(CROSSFADE_DEG / entry.panSpeed / 2, join - Math.max(cursor, skip.before.start), (next - resume) / 2);
-      if (half > SAME) {
-        hold(cursor, join - half, cur);
-        hold(join - half, join, cur, { side: 'out', at: resume, view: view(to) });
+    const effect = entry ? effectAt(entry, floor, edl[i + 1]?.t ?? duration, ranges) : null;
+    if (effect) {
+      const { kind, join, resume, before, after } = effect;
+      const part = before / (before + after);
+      bar(join - before, false);
+      if (effect.skipped) {
+        hold(join - before, join, cur, { side: 'out', kind, x0: 0, x1: part, at: resume, view: view(to) });
         hold(join, resume, cur);
-        hold(resume, resume + half, to, { side: 'in', at: join, view: view(cur) });
-        cursor = resume + half;
-        cur = to;
-        continue;
+        hold(resume, resume + after, to, { side: 'in', kind, x0: part, x1: 1, at: join, view: view(cur) });
+      } else {
+        hold(join - before, resume + after, cur, { side: 'over', kind, x0: 0, x1: 1, view: view(to) });
       }
+      cursor = resume + after;
+      cur = to;
+      entered = true;
+      continue;
     }
     const same = !entry || samePicture(cur, to);
     const kind = same ? null : sanitizePanKind(entry.panKind);
     const allowed = !skip && (same || (kind && transitionKinds(cur, to).includes(kind)));
-    const speed = allowed ? (entry?.panSpeed || 0) : 0;
+    const speed = allowed && !sanitizeEffect(entry?.effect) ? (entry?.panSpeed || 0) : 0;
     const panCurve = speed > 0 ? sanitizePanCurve(entry.panCurve) : null;
     const panDirection = speed > 0 ? sanitizePanDirection(entry.panDirection) : null;
     // A transition to another picture takes time even where the two cameras aim the same way (TRANSITION_MIN).
@@ -899,7 +989,7 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     // whole preceding hold, but never run past its start (which would mean
     // seeking to a negative timestamp). If the requested speed doesn't fit,
     // the pan is shorter than asked for rather than corrupting the timeline.
-    const room = Math.max(0, nextT - cursor);
+    const room = Math.max(0, nextT - floor);
     const pan = Math.min(desiredPan, room);
     const holdEnd = pan > 0 ? nextT - pan : nextT;
     // Moves are a plain pan's: a transition's path is its own. A picture whose zoom is fixed has no zoom to move.
@@ -908,14 +998,7 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     const panMoves = Object.keys(ownMoves).length
       ? fitPanMoves(ownMoves, { yaw: panYawDelta(cur.yaw, to.yaw, panDirection), pitch: to.pitch - cur.pitch, roll: normalizeAngle(to.roll - cur.roll), dur: pan, panCurve })
       : null;
-    if (holdEnd > cursor) {
-      segments.push({
-        type: 'hold', start: cursor, dur: holdEnd - cursor, yaw: cur.yaw, pitch: cur.pitch, roll: cur.roll, fov: cur.fov, projection: cur.projection,
-        ...(hasBulge(cur.bulge) ? { bulge: cur.bulge } : {}),
-        ...(withCameras ? { camera: cur.index + 1 } : {}),
-      });
-    }
-    cursor = holdEnd;
+    bar(holdEnd, !(pan > 0));
     if (entry && pan > 0) {
       segments.push({
         type: 'pan', start: cursor, dur: pan, fromYaw: cur.yaw, toYaw: to.yaw, fromPitch: cur.pitch, toPitch: to.pitch,
@@ -931,6 +1014,7 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
       });
       cursor += pan;
     }
+    entered = pan > 0;
     if (entry) cur = to;
   }
   return segments;
@@ -946,7 +1030,7 @@ export function cameraTimeline({ edl, cameras, pitches, duration, flat = false, 
   const segments = planSegments(sorted, cameras, pitches, duration, flat, rolls, fovs, { withCameras: true, projections, bulges, ranges });
   return segments.map((seg) => {
     let text;
-    if (seg.type === 'pan') {
+    if (seg.type === 'pan' && !seg.own) {
       text = `CAM ${seg.fromCamera} → CAM ${seg.toCamera}`;
     } else if (flat) {
       text = `CAM ${seg.camera}`;
@@ -954,7 +1038,7 @@ export function cameraTimeline({ edl, cameras, pitches, duration, flat = false, 
       const rear = isRearAim(seg.yaw ?? cameras[seg.camera - 1], seg.pitch ?? pitches[seg.camera - 1] ?? 0);
       text = `CAM ${seg.camera} · ${rear ? 'BACK' : 'FRONT'}`;
     }
-    return { start: seg.start, end: seg.start + seg.dur, text, pan: seg.type === 'pan' };
+    return { start: seg.start, end: seg.start + seg.dur, text, pan: seg.type === 'pan' && !seg.own };
   });
 }
 
@@ -1098,7 +1182,7 @@ export function planChunks(segments, { totalFrames, fps, chunkSeconds, ranges = 
             && !rollMovesOf(seg)
             && !fovMovesOf(seg)),
           flat: Boolean(seg.flat),
-          // A crossfade's other shot is one frame of it: the first after the skip, or the last before it.
+          // The other shot of an effect over a skip is one frame of it: the first after the skip, or the last before it.
           ...(seg.fade?.side === 'over' ? { fade: seg.fade } : seg.fade ? { fade: { ...seg.fade, frame: Math.max(0, Math.min(totalFrames, Math.round(seg.fade.at * fps)) - (seg.fade.side === 'in' ? 1 : 0)) } } : {}),
           projection: seg.projection,
           ...(seg.bulge ? { bulge: seg.bulge } : {}),
@@ -1289,8 +1373,9 @@ function v360Filter(yaw, pitch, hfov, vfov, width, height, { resetRot = false, i
 }
 
 /**
- * A hold's filters and inputs: its `chain`, with a crossfade's still laid over it (`fade`: the still's file, the chunk's
- * place `index0` in its half of `total` frames), then the overlay and the watermark.
+ * A hold's filters and inputs: its `chain`, with an effect's other picture laid over it (`fade`: its file, `kind`, the
+ * part `x0`..`x1` of the effect this hold's `total` frames are, the chunk's place `index0` in them), then the overlay and
+ * the watermark. Everything is drawn at the middle of each frame, as the web editor's effectDraw.
  */
 function holdInputs(src, chain, { start, width, height, threads, watermark, overlay, fade, num, den }) {
   const args = [
@@ -1305,18 +1390,40 @@ function holdInputs(src, chain, { start, width, height, threads, watermark, over
   let graph = `[0:v]${withOverlay(chain, overlay)}`;
   if (fade) {
     const sec = den / num;
-    // One fade over the whole crossfade: the first half of it here, or the second, at the middle of each frame; a fade
-    // `over` is all here, and its other camera plays.
-    const at = fade.index0 + (fade.side === 'in' ? fade.total : 0) + 0.5;
-    const over = fade.side === 'over';
-    const still = `[${watermark ? 2 : 1}:v]${over ? '' : 'loop=loop=-1:size=1:start=0,'}settb=1/90000,setpts=(N+${at})*${sec.toFixed(10)}/TB,format=yuva420p,`
-      + `fade=t=${fade.side === 'in' ? 'out' : 'in'}:st=0:d=${((over ? 1 : 2) * fade.total * sec).toFixed(8)}:alpha=1,setpts=PTS-STARTPTS[still]`;
-    graph = `${still};[0:v]${chain}[live];${withOverlay('[live][still]overlay=0:0:format=yuv420,setpts=PTS-STARTPTS', overlay)}`;
+    // The effect's whole length in frames, and the first frame's place in it.
+    const whole = fade.total / (fade.x1 - fade.x0);
+    const at = fade.x0 * whole + fade.index0 + 0.5;
+    const len = whole * sec;
+    const clock = `settb=1/90000,setpts=(N+${at})*${sec.toFixed(10)}/TB`;
+    const zero = 'setpts=PTS-STARTPTS';
+    // The new camera is the other picture, but in the half after a skip it plays and the old shot lies over it.
+    const newOver = fade.side !== 'in';
+    const other = `[${watermark ? 2 : 1}:v]${fade.side === 'over' ? '' : 'loop=loop=-1:size=1:start=0,'}${clock}`;
+    const half = (len / 2).toFixed(8);
+    const out = `fade=t=out:st=0:d=${half}`;
+    const into = `fade=t=in:st=${half}:d=${half}`;
+    let live = `[0:v]${chain}`;
+    let over = '';
+    let still;
+    if (fade.kind === 'black') {
+      // The old picture goes dark by the middle, the new one comes up from it: only one of the two shows.
+      live += `,${clock},${newOver ? out : into},${zero}`;
+      still = `${other},${newOver ? into : out},${zero}[still]`;
+      over = `:enable='${newOver ? 'gte' : 'lt'}(t,${(len / 2 - at * sec).toFixed(8)})'`;
+    } else if (fade.kind === 'wipe') {
+      // Where the other picture shows: the new one left of the line, or the old one right of it.
+      const line = `${width}*(N+${at})/${whole}`;
+      still = `${other},${zero},format=yuv420p[pic];color=black:s=${width}x2:r=${num}/${den},format=gray,geq=lum='255*${newOver ? 'lt' : 'gte'}(X+0.5,${line})',`
+        + `scale=${width}:${height}:flags=neighbor,settb=1/90000,setpts=N*${sec.toFixed(10)}/TB[mask];[pic][mask]alphamerge[still]`;
+    } else {
+      still = `${other},format=yuva420p,fade=t=${newOver ? 'in' : 'out'}:st=0:d=${len.toFixed(8)}:alpha=1,${zero}[still]`;
+    }
+    graph = `${still};${live}[live];${withOverlay(`[live][still]overlay=0:0:format=yuv420${over},${zero}`, overlay)}`;
   }
   return [...args, '-filter_complex_threads', String(threads), '-filter_complex', watermark ? watermarkOverlay(width, height, `${graph}[base];[base]`) : graph];
 }
 
-/** The still of a crossfade: the frame of the other shot at `start`, through its camera, kept without loss. */
+/** The still of an effect over a skip: the frame of the other shot at `start`, through its camera, kept without loss. */
 async function renderStill(src, out, { start, yaw, pitch, roll, resetRot, projection, fov, bulge, width, height, threads = 2, ff }) {
   const { hfov, vfov } = projectedFieldOfView(width, height, fov, projection, bulge);
   await ff([
@@ -1937,9 +2044,9 @@ export async function renderFromEdl(src, out, edl, {
         });
       } else await renderHold(src, clip, { ...through, yaw: other.yaw, pitch: other.pitch, roll: other.roll });
       disk.note();
-      shared.fade = { file: clip, side: 'over', index0: seg.index0, total: seg.panFrames };
+      shared.fade = { ...seg.fade, file: clip, index0: seg.index0, total: seg.panFrames };
     } else if (seg.fade) {
-      const { view: other, frame, side } = seg.fade;
+      const { view: other, frame } = seg.fade;
       const corr = stabilization?.corrections;
       const aim = corr ? viewAngles([corr[Math.min(corr.length - 1, frame)]], other)[0] : other;
       const still = path.join(tmp, `still-${i}.mp4`);
@@ -1948,7 +2055,7 @@ export async function renderFromEdl(src, out, edl, {
         projection: other.projection, fov: other.fov, bulge: other.bulge, width, height, threads, ff,
       });
       disk.note();
-      shared.fade = { file: still, side, index0: seg.index0, total: seg.panFrames };
+      shared.fade = { ...seg.fade, file: still, index0: seg.index0, total: seg.panFrames };
     }
     if (seg.blend) {
       const pose = (n) => panPose(seg.fromYaw, seg.toYaw, seg.fromPitch ?? 0, seg.toPitch ?? seg.fromPitch ?? 0, seg.index0 + n, seg.panFrames, panExtra(seg));
@@ -2036,7 +2143,7 @@ export async function renderFromEdl(src, out, edl, {
     files[i] = file;
     completed += 1;
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
-    const kind = seg.fade ? `crossfade${stabilization ? ' stab' : ''}` : seg.blend ? `${seg.blend}${stabilization ? ' stab' : ''}` : stabilization && !seg.flat ? `${seg.type} stab` : seg.flat ? 'hold fit' : (seg.type === 'pan' ? (seg.yawOnly ? 'pan yaw' : 'pan pitch') : seg.type);
+    const kind = seg.fade ? `${seg.fade.kind}${stabilization ? ' stab' : ''}` : seg.blend ? `${seg.blend}${stabilization ? ' stab' : ''}` : stabilization && !seg.flat ? `${seg.type} stab` : seg.flat ? 'hold fit' : (seg.type === 'pan' ? (seg.yawOnly ? 'pan yaw' : 'pan pitch') : seg.type);
     const absolute = rangeFrom + i;
     log?.(`chunk ${absolute + 1}/${allChunks.length} ${kind} ${seg.frames}f in ${seconds}s`);
     onSegment?.(seg, i, chunks.length, completed);

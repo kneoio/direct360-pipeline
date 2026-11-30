@@ -67,11 +67,11 @@ test('a curve that does not start and end on 50, or never leaves it, is dropped'
   assert.deepEqual(e, { t: 5, camera: 2, panSpeed: 10, panMoves: { zoom: curve } });
 });
 
-test('each move renders the way it needs; a blend and a fixed zoom have none', () => {
+test('each move renders the way it needs; an effect and a fixed zoom have none', () => {
   assert.equal(chunk(plan(null)).yawOnly, true);
   assert.equal(chunk(plan({ yaw: bump(70) })).yawOnly, true);
   for (const channel of ['pitch', 'roll', 'zoom']) assert.equal(chunk(plan({ [channel]: bump(60) })).yawOnly, false, channel);
-  const blend = planSegments([{ t: 0, camera: 1 }, { t: 12, camera: 2, panSpeed: 15, panKind: 'blend', panMoves: { yaw: bump(60) } }], [0, 60], [0, 0], 14);
+  const blend = planSegments([{ t: 0, camera: 1 }, { t: 12, camera: 2, panSpeed: 15, effect: { kind: 'blend', before: 1, after: 1 }, panMoves: { yaw: bump(60) } }], [0, 60], [0, 0], 14);
   assert.ok(blend.every((s) => s.type === 'hold' && !('panMoves' in s)));
   const pannini = plan({ yaw: bump(60), zoom: bump(60) }, { fovs: [140, 140], projections: ['pannini', 'pannini'] });
   assert.ok(pannini.panMoves.yaw && !pannini.panMoves.zoom);
