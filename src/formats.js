@@ -135,15 +135,29 @@ export function clampFov(projection, fov) {
   return Math.min(max, Math.max(min, fov));
 }
 
+/** Where the frame's edge falls at a fov, per projection (the web editor's lens.js EDGE): a zoom of 2 halves it. */
+const ZOOM_EDGE = {
+  flat: { of: (fov) => Math.tan((fov * Math.PI) / 360), fov: (edge) => (Math.atan(edge) * 360) / Math.PI },
+  fisheye: { of: (fov) => fov, fov: (edge) => edge },
+  planet: { of: (fov) => Math.tan((fov * Math.PI) / 720), fov: (edge) => (Math.atan(edge) * 720) / Math.PI },
+};
+
+/** `fov` zoomed in by `doublings` (1: twice as close, -1: half), held inside its projection's range. Not for pannini. */
+export function zoomedFov(projection, fov, doublings) {
+  if (!doublings) return fov;
+  const edge = ZOOM_EDGE[projectionOf(projection)];
+  return clampFov(projection, edge.fov(edge.of(fov) / 2 ** doublings));
+}
+
 /**
  * Horizontal/vertical field of view for a flat frame: `fov` degrees across its
  * long side, the short side scaled to match — so a portrait frame gets the
  * same zoom as a landscape one, turned on its side.
  */
-export function fieldOfView(width, height, fov = 100) {
+export function fieldOfView(width, height, fov = 100, round = Math.round) {
   return width >= height
-    ? { hfov: fov, vfov: Math.round((fov * height) / width) }
-    : { hfov: Math.round((fov * width) / height), vfov: fov };
+    ? { hfov: fov, vfov: round((fov * height) / width) }
+    : { hfov: round((fov * width) / height), vfov: fov };
 }
 
 /**
@@ -169,18 +183,19 @@ export function panniniSide(width, height, fov) {
  * equidistant, so the angle splits by the plain ratio of the sides. Planet
  * (stereographic) puts the edge at tan(fov / 4), so the short side takes the
  * same share of that tangent. Pannini has no fov in v360: it gets the fixed
- * PANNINI_FOV and `panniniSide` does the zoom.
+ * PANNINI_FOV and `panniniSide` does the zoom. `round` is how the short side is rounded (whole degrees; a zoom moving
+ * frame by frame takes it as it is, so it does not step).
  */
-export function projectedFieldOfView(width, height, fov, projection = PROJECTION_DEFAULT, bulge = null) {
+export function projectedFieldOfView(width, height, fov, projection = PROJECTION_DEFAULT, bulge = null, round = Math.round) {
   const kind = projectionOf(projection);
   if (kind === 'pannini') return fieldOfView(width, height, PANNINI_FOV);
   let view;
   if (kind === 'flat' || kind === 'fisheye') {
-    view = fieldOfView(width, height, fov);
+    view = fieldOfView(width, height, fov, round);
   } else {
     const long = Math.max(width, height);
     const short = Math.min(width, height);
-    const across = Math.round((4 * Math.atan((short / long) * Math.tan((fov * Math.PI) / 720)) * 180) / Math.PI);
+    const across = round((4 * Math.atan((short / long) * Math.tan((fov * Math.PI) / 720)) * 180) / Math.PI);
     view = width >= height ? { hfov: fov, vfov: across } : { hfov: across, vfov: fov };
   }
   if (!hasBulge(bulge)) return view;
