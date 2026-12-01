@@ -18,12 +18,11 @@ test('the blur rule is the web editor\'s: none up to BLUR_FROM frame widths a se
 });
 
 test('panBlurPixels: an even pan blurs the same on every frame, a slow one not at all', () => {
-  const even = [{ at: 0, level: 70 }, { at: 1, level: 70 }];
-  const fast = (n) => panPose(0, 180, 0, 0, n, 31, { curve: even });
+  const fast = (n) => panPose(0, 180, 0, 0, n, 31);
   const pxs = panBlurPixels(fast, 31, { fps: 30, fromFov: 100, toFov: 100, width: 1920, height: 1080, srcWidth: 3600 });
   // 180° in a second: 130° a second past the 50 it starts at, 130/60° of smear, 10 px a degree.
   for (const px of pxs) assert.ok(Math.abs(px - (130 / 60) * 10) < 1e-6, String(px));
-  const slow = (n) => panPose(0, 30, 0, 0, n, 31, { curve: even });
+  const slow = (n) => panPose(0, 30, 0, 0, n, 31);
   assert.ok(panBlurPixels(slow, 31, { fps: 30, fromFov: 100, toFov: 100, width: 1920, height: 1080, srcWidth: 3600 }).every((px) => px === 0));
 });
 
@@ -78,7 +77,7 @@ test('a fast pan renders blurred across, as the 360 picture smeared by its turn;
     const panFrames = Math.round(pan.dur * 30);
     const first = Math.round(pan.start * 30);
     const local = Math.floor(panFrames / 2);
-    const poseAt = (n) => panPose(0, 170, 0, 0, n, panFrames, { curve: pan.panCurve, direction: pan.panDirection });
+    const poseAt = (n) => panPose(0, 170, 0, 0, n, panFrames, { direction: pan.panDirection });
     const px = panBlurPixels(poseAt, panFrames, { fps: 30, fromFov: fov, toFov: fov, width, height, srcWidth: 1440 })[local];
     assert.ok(px > 4, `the middle of the pan blurs (${px} px)`);
     const pose = poseAt(local);

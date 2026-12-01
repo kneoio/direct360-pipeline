@@ -62,7 +62,7 @@ test('random cuts with pans, effects, opening and closing moves and skips: the w
     render.forEach((seg, k) => {
       if (seg.type !== 'pan' || seg.blend) return;
       for (const n of [0, 20, 50, 83, 100]) {
-        const a = panPose(seg.fromYaw, seg.toYaw, seg.fromPitch, seg.toPitch, n, 101, { curve: seg.panCurve, direction: seg.panDirection, moves: seg.panMoves, fromRoll: seg.fromRoll, toRoll: seg.toRoll, fromFov: seg.fromFov, toFov: seg.toFov, projection: seg.projection });
+        const a = panPose(seg.fromYaw, seg.toYaw, seg.fromPitch, seg.toPitch, n, 101, { direction: seg.panDirection, moves: seg.panMoves, fromRoll: seg.fromRoll, toRoll: seg.toRoll, fromFov: seg.fromFov, toFov: seg.toFov, projection: seg.projection });
         const b = web.poseAt([live[k]], live[k].start + (live[k].end - live[k].start) * (n / 100) - (n === 100 ? 1e-9 : 0));
         const apart = (x, y) => Math.abs((((x - y + 180) % 360) + 360) % 360 - 180);
         assert.ok(apart(a.yaw, b.yaw) < 1e-3 && Math.abs(a.pitch - b.pitch) < 1e-3 && apart(a.roll, b.roll) < 1e-3 && Math.abs((a.zoomed ?? a.fov) - b.fov) < 1e-3, `seed ${seed}, segment ${k}, ${n} %: ${JSON.stringify(a)} ${JSON.stringify(b)}`);

@@ -15,9 +15,9 @@
  * cameras 14° apart both feel like the same motion at a given panSpeed,
  * where a fixed duration would whip through the far pair and crawl through
  * the near one. The actual time a pan takes is angularDistance / panSpeed,
- * computed per pair of cameras in `planSegments`. An entry with panSpeed may
- * also say how the pan's speed changes over its length (`panCurve`, see
- * DEFAULT_PAN_CURVE), which way round the yaw turns (`panDirection`: left
+ * computed per pair of cameras in `planSegments`, and it moves evenly all the
+ * way: as far on its way as of its length. An entry with panSpeed may also say
+ * which way round the yaw turns (`panDirection`: left
  * or right; the short way when absent) and what it adds to its path on the way
  * (`panMoves`, see MOVE_REACH).
  *
@@ -52,18 +52,18 @@
  * v360 draws a larger view and remap warps it into the frame. That warp is
  * fixed for the whole ffmpeg, so a pan between two different shapes is a cut
  * too. A hold is one static v360 with
- * them. A pan interpolates yaw, pitch, roll and fov on the same ease, and its
+ * them. A pan interpolates yaw, pitch, roll and fov on the same even way, and its
  * length counts all four (the 4-D distance in degrees, so two cameras that
  * only differ in roll or zoom still get a real pan, not a cut).
  *
  * On a 360 source, holds are one static v360. A pan whose pitch, roll and fov stay put is a horizontal
- * spin of the equirect: the scroll filter shifts each frame (same ease as
+ * spin of the equirect: the scroll filter shifts each frame (same way as
  * the old per-frame yaw) and one v360 with a fixed yaw builds its remap
  * once. A pan that also changes pitch is one v360 per chunk: the same
  * scroll carries the yaw, and sendcmd sets pitch at each frame time with
  * `reset_rot=1`. Without that flag v360 zeros the other axis and multiplies
  * the rotation onto the previous quaternion, so the picture walks away from
- * the eased pose. A pan whose roll or fov changes takes the same route, with
+ * the pose. A pan whose roll or fov changes takes the same route, with
  * roll, h_fov and v_fov sent on every frame too (v360 accepts all three as
  * runtime commands). Holds and pans are split into chunks so those encodes run
  * together.
@@ -115,37 +115,17 @@ export function finalCrf(raw) {
   return crf;
 }
 
-/**
- * Pan easing: speed ramps up over the first PAN_RAMP of the pan, holds
- * steady, and ramps down over the last PAN_RAMP. A cubic ease-in-out peaked
- * at 3x the average speed mid-pan, which read as a whip in the middle; this
- * peaks at 1 / (1 - PAN_RAMP) — about 1.4x — and the pan still takes the
- * same total time.
- */
-const PAN_RAMP = 0.3;
-const easeInOut = (x) => {
-  const peak = 1 / (1 - PAN_RAMP);
-  if (x < PAN_RAMP) return (peak * x * x) / (2 * PAN_RAMP);
-  if (x > 1 - PAN_RAMP) return 1 - (peak * (1 - x) * (1 - x)) / (2 * PAN_RAMP);
-  return peak * (x - PAN_RAMP / 2);
-};
 const normalizeAngle = (deg) => (((deg + 180) % 360 + 360) % 360) - 180;
 
 /**
- * A pan's speed over its length: points `[{at, level, slope?}]`, `at` from 0
- * to 1, `level` 0..100, the speed relative to the peak. A point with a `slope`
- * (levels per whole length) has a handle: the curve passes through it at that
- * slope and bends smoothly to the next point (a cubic Hermite, each end with
- * its own handle, or the straight line's slope where it has none); between two
- * points without handles it is the straight line. The default is the ramp
- * `easeInOut` is made from (mean level 70), so a pan without a curve moves
- * and lasts as it always did; a pan with one lasts 70 / mean(curve) as long.
- * The web editor draws and times a curve with the same table (curveTable).
+ * A move's curve is points `[{at, level, slope?}]`, `at` from 0 to 1, `level`
+ * 0..100. A point with a `slope` (levels per whole length) has a handle: the
+ * curve passes through it at that slope and bends smoothly to the next point
+ * (a cubic Hermite, each end with its own handle, or the straight line's slope
+ * where it has none); between two points without handles it is the straight
+ * line. The web editor draws a curve with the same table (curveTable).
  */
-export const DEFAULT_PAN_CURVE = [{ at: 0, level: 0 }, { at: 0.3, level: 100 }, { at: 0.7, level: 100 }, { at: 1, level: 0 }];
-const DEFAULT_PAN_MEAN = 70;
-const PAN_CURVE_POINTS = [2, 12];
-const PAN_CURVE_MIN_MEAN = 5;
+const CURVE_POINTS = [2, 12];
 
 /** The steepest a handle may be, in levels per whole length. */
 export const PAN_SLOPE_MAX = 2000;
@@ -167,7 +147,7 @@ function stretchLevel(a, b, t) {
 const tableCache = new WeakMap();
 
 /**
- * The curve as straight pieces: `xs` and `levels` of their ends and `sums`, the area under it up to each. A stretch
+ * The curve as straight pieces: `xs` and `levels` of their ends. A stretch
  * between two points without handles is one piece (exact); a bent one is CURVE_STEPS pieces.
  */
 export function curveTable(curve) {
@@ -185,27 +165,14 @@ export function curveTable(curve) {
       levels.push(k === steps ? b.level : stretchLevel(a, b, k / steps));
     }
   }
-  const sums = [0];
-  for (let j = 1; j < xs.length; j++) sums.push(sums[j - 1] + ((levels[j] + levels[j - 1]) / 2) * (xs[j] - xs[j - 1]));
-  table = { xs, levels, sums };
+  table = { xs, levels };
   tableCache.set(curve, table);
   return table;
 }
 
-/** The area under the speed `curve` over 0..1: its mean level. */
-export function panCurveMean(curve) {
-  return curveTable(curve).sums.at(-1);
-}
-
-/** `raw` as a usable curve (numbers kept, a handle's slope held to ±PAN_SLOPE_MAX), or null when it is not one: 2 to 12 points in order from 0 to 1, levels 0..100, mean level at least 5. */
-export function sanitizePanCurve(raw) {
-  const curve = curvePoints(raw);
-  return curve && panCurveMean(curve) >= PAN_CURVE_MIN_MEAN ? curve : null;
-}
-
-/** `raw` as a curve's points (see sanitizePanCurve, whatever its mean), or null. */
+/** `raw` as a curve's points (numbers kept, a handle's slope held to ±PAN_SLOPE_MAX), or null when it is not one: 2 to 12 points in order from 0 to 1, levels 0..100. */
 function curvePoints(raw) {
-  if (!Array.isArray(raw) || raw.length < PAN_CURVE_POINTS[0] || raw.length > PAN_CURVE_POINTS[1]) return null;
+  if (!Array.isArray(raw) || raw.length < CURVE_POINTS[0] || raw.length > CURVE_POINTS[1]) return null;
   const curve = raw.map((point) => {
     const slope = Number(point?.slope);
     return {
@@ -222,7 +189,7 @@ function curvePoints(raw) {
 
 /**
  * A pan's own moves (`panMoves`: {yaw?, pitch?, roll?, zoom?}): per channel a curve over the pan's length of how much it
- * adds to the pan's path there. Its points are a speed curve's (levels 0..100), where 50 adds nothing, 100 the channel's
+ * adds to the pan's path there. Its points have levels 0..100, where 50 adds nothing, 100 the channel's
  * MOVE_REACH and 0 as much the other way (degrees; `zoom` in doublings). Both ends stay on 50, so the pan still starts
  * and ends exactly on its cameras. The web editor's plan.js is the same.
  */
@@ -340,7 +307,7 @@ export const TRANSITION_MIN = 45;
 const smooth = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
 
 /**
- * How much of the new picture a transition shows at progress `p` (0..1 on the pan's ease): planet
+ * How much of the new picture a transition shows at progress `p` (0..1): planet
  * fades in its flat part, softly at both ends (the web editor's plan.js transitionWeight).
  */
 export function transitionWeight(kind, fromProjection, p) {
@@ -375,7 +342,7 @@ function zoomForAngle(pic, base, axis, angle) {
 }
 
 /**
- * The two pictures of a transition `p` of the way (on the pan's ease), as the web editor's lens.js transitionLayers
+ * The two pictures of a transition `p` of the way , as the web editor's lens.js transitionLayers
  * draws them: each at its own camera's zoom with a frame `zoom` ([across, up]) so both show the same thing MATCH_AT
  * out from the middle, across and up; that angle goes evenly (in log) from the first camera's to the second's. At p 0
  * the first is exactly its camera, at p 1 the second. `pose` is the first picture ({projection, fov, bulge}) with the
@@ -391,24 +358,6 @@ export function transitionLayers(pose, base) {
     return [p <= 0 ? 1 : zoomForAngle(under, base, axis, angle), p >= 1 ? 1 : zoomForAngle(mix, base, axis, angle)];
   });
   return [{ ...under, zoom: [zooms[0][0], zooms[1][0]] }, { ...mix, zoom: [zooms[0][1], zooms[1][1]] }];
-}
-
-/**
- * How far along the yaw (and everything else) a pan is at `x` of its length:
- * the area under the speed curve up to x over its whole area. Without a curve
- * that is `easeInOut`.
- */
-export function panProgress(curve, x) {
-  if (!curve) return easeInOut(x);
-  if (x <= 0) return 0;
-  if (x >= 1) return 1;
-  const { xs, levels, sums } = curveTable(curve);
-  let j = 1;
-  while (j < xs.length - 1 && xs[j] <= x) j++;
-  const width = xs[j] - xs[j - 1];
-  const d = x - xs[j - 1];
-  const slope = width > 0 ? (levels[j] - levels[j - 1]) / width : 0;
-  return (sums[j - 1] + levels[j - 1] * d + (slope * d * d) / 2) / sums.at(-1);
 }
 
 /**
@@ -759,8 +708,6 @@ export function sanitizeEdl(edl, cameraCount) {
     if (effect) entry.effect = effect;
     else if (Number.isFinite(pan) && pan > 0) {
       entry.panSpeed = pan;
-      const curve = sanitizePanCurve(raw?.panCurve);
-      if (curve) entry.panCurve = curve;
       const direction = sanitizePanDirection(raw?.panDirection);
       if (direction) entry.panDirection = direction;
       const moves = sanitizePanMoves(raw?.panMoves);
@@ -972,13 +919,11 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     const kind = same ? null : sanitizePanKind(entry.panKind);
     const allowed = !skip && (same || (kind && transitionKinds(cur, to).includes(kind)));
     const speed = allowed && !sanitizeEffect(entry?.effect) ? (entry?.panSpeed || 0) : 0;
-    const panCurve = speed > 0 ? sanitizePanCurve(entry.panCurve) : null;
     const panDirection = speed > 0 ? sanitizePanDirection(entry.panDirection) : null;
     // A transition to another picture takes time even where the two cameras aim the same way (TRANSITION_MIN).
     const distance = speed > 0 ? aimDistance(cur.yaw, cur.pitch, to.yaw, to.pitch, cur.roll, to.roll, cur.fov, to.fov, panDirection) : 0;
     const apart = speed > 0 && !same ? Math.max(distance, TRANSITION_MIN) : distance;
-    // A curve dragged lower is a slower pan, so a longer one; the default curve is 70 / 70 = exactly 1.
-    const desiredPan = (apart / (speed || 1)) * (panCurve ? DEFAULT_PAN_MEAN / panCurveMean(panCurve) : 1);
+    const desiredPan = apart / (speed || 1);
     // A pan can use at most the time since the previous pick — it can eat the
     // whole preceding hold, but never run past its start (which would mean
     // seeking to a negative timestamp). If the requested speed doesn't fit,
@@ -996,7 +941,6 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
         type: 'pan', start: cursor, dur: pan, fromYaw: cur.yaw, toYaw: to.yaw, fromPitch: cur.pitch, toPitch: to.pitch,
         fromRoll: cur.roll, toRoll: to.roll, fromFov: cur.fov, toFov: to.fov, projection: cur.projection,
         ...(hasBulge(cur.bulge) ? { bulge: cur.bulge } : {}),
-        ...(panCurve ? { panCurve } : {}),
         ...(panDirection ? { panDirection } : {}),
         ...(panMoves ? { panMoves } : {}),
         ...(kind ? { blend: kind, toProjection: to.projection, ...(hasBulge(to.bulge) ? { toBulge: to.bulge } : {}) } : {}),
@@ -1054,7 +998,7 @@ export function chunkMinSeconds(clipDuration, cores, env = process.env) {
 }
 
 /**
- * Yaw, pitch, roll and fov on the same ease the per-frame pan uses.
+ * Yaw, pitch, roll and fov evenly along the pan, as the per-frame pan uses them.
  * `unwrapped` does not fold at ±180. Roll takes the short way round like yaw.
  * `extra` carries the other two channels: {fromRoll, toRoll, fromFov, toFov};
  * left out they stay at 0° and the default fov. Its `moves` add to yaw, pitch, roll and zoom on the way; with a
@@ -1063,7 +1007,7 @@ export function chunkMinSeconds(clipDuration, cores, env = process.env) {
 export function panPose(fromYaw, toYaw, fromPitch, toPitch, index, panFrames, extra = {}) {
   const denom = Math.max(1, panFrames - 1);
   const x = panFrames <= 1 ? 0 : index / denom;
-  const p = panProgress(extra.curve, x);
+  const p = x;
   const add = (channel) => moveAt(extra.moves, channel, x);
   const delta = panYawDelta(fromYaw, toYaw, extra.direction);
   const unwrapped = fromYaw + delta * p + add('yaw');
@@ -1085,7 +1029,7 @@ export function panPose(fromYaw, toYaw, fromPitch, toPitch, index, panFrames, ex
 }
 
 /** The roll/fov part of a pan chunk or segment, in the shape `panPose` takes. */
-const panExtra = (seg) => ({ fromRoll: seg.fromRoll, toRoll: seg.toRoll, fromFov: seg.fromFov, toFov: seg.toFov, curve: seg.panCurve, direction: seg.panDirection, moves: seg.panMoves, projection: seg.projection });
+const panExtra = (seg) => ({ fromRoll: seg.fromRoll, toRoll: seg.toRoll, fromFov: seg.fromFov, toFov: seg.toFov, direction: seg.panDirection, moves: seg.panMoves, projection: seg.projection });
 
 /**
  * v360's h_fov/v_fov at `fov` degrees for the output size, and at a pose
@@ -1127,8 +1071,8 @@ const fovMovesOf = (seg) => Math.abs((seg.toFov ?? FOV_DEFAULT) - (seg.fromFov ?
  * ranges. Chunks tile the kept `ranges` (`[{ fromFrame, toFrame }]`, the whole
  * video unless the edit is trimmed or has skips) and never cross a range
  * boundary, so a later concat neither repeats nor drops a frame. A pan
- * chunk's `index0` is its first frame inside the pan, which is what the ease
- * is evaluated at; a range that starts inside a pan keeps the pan's own ease.
+ * chunk's `index0` is its first frame inside the pan, which is what the pose
+ * is evaluated at; a range that starts inside a pan keeps the pan's own way.
  * `outFrame` is the chunk's first frame in the output.
  */
 export function planChunks(segments, { totalFrames, fps, chunkSeconds, ranges = [{ fromFrame: 0, toFrame: totalFrames }] }) {
@@ -1165,7 +1109,6 @@ export function planChunks(segments, { totalFrames, fps, chunkSeconds, ranges = 
           toRoll: seg.toRoll,
           fromFov: seg.fromFov,
           toFov: seg.toFov,
-          panCurve: seg.panCurve,
           panDirection: seg.panDirection,
           panMoves: seg.panMoves,
           ...(seg.blend ? { blend: seg.blend, toProjection: seg.toProjection, ...(seg.toBulge ? { toBulge: seg.toBulge } : {}) } : {}),
@@ -1459,9 +1402,9 @@ async function renderHold(src, out, { start, yaw, pitch, roll = 0, hfov, vfov, p
  */
 async function renderYawPan(src, out, {
   start, frames, index0, panFrames, fromYaw, toYaw, pitch, roll = 0, hfov, vfov, projection, fov, bulge = null, width, height,
-  preset, crf, threads = 2, watermark = false, overlay = null, num, den, ff, tmp, chunkIndex, panCurve, panDirection, panMoves = null, srcW,
+  preset, crf, threads = 2, watermark = false, overlay = null, num, den, ff, tmp, chunkIndex, panDirection, panMoves = null, srcW,
 }) {
-  const extra = { curve: panCurve, direction: panDirection, moves: panMoves };
+  const extra = { direction: panDirection, moves: panMoves };
   const pose0 = panPose(fromYaw, toYaw, pitch, pitch, index0, panFrames, extra);
   const cmdFile = path.join(tmp, `scroll-${chunkIndex}.cmd`);
   const poseAt = (n) => panPose(fromYaw, toYaw, pitch, pitch, index0 + n, panFrames, extra);
@@ -1604,9 +1547,9 @@ async function renderPitchPan(src, out, {
   start, frames, index0, panFrames, fromYaw, toYaw, fromPitch, toPitch,
   fromRoll = 0, toRoll = 0, fromFov = FOV_DEFAULT, toFov = FOV_DEFAULT, projection = 'flat', bulge = null,
   width, height, preset, crf, threads = 2, watermark = false, overlay = null,
-  num, den, ff, tmp, chunkIndex, panCurve, panDirection, panMoves = null, srcW,
+  num, den, ff, tmp, chunkIndex, panDirection, panMoves = null, srcW,
 }) {
-  const extra = { fromRoll, toRoll, fromFov, toFov, curve: panCurve, direction: panDirection, moves: panMoves, projection };
+  const extra = { fromRoll, toRoll, fromFov, toFov, direction: panDirection, moves: panMoves, projection };
   const pitchMoves = pitchMovesOf({ fromPitch, toPitch, panMoves });
   const rollMoves = rollMovesOf({ fromRoll, toRoll, panMoves });
   const fovMoves = fovMovesOf({ fromFov, toFov, panMoves });
@@ -1751,7 +1694,7 @@ async function renderStabilized(src, out, {
 async function renderPanPreview(src, out, {
   start, fromYaw, toYaw, fromPitch, toPitch, pitch = 0, roll = 0, hfov, vfov, projection, fov, bulge = null, width, height,
   num, den, tmp, preset, crf, sampleFps, parallel, direct = false,
-  frames, index0 = 0, panFrames, seekFrame = 0, seekOrigin = 0, ff = (args) => run(FFMPEG, args), disk, panCurve, panDirection, panMoves = null,
+  frames, index0 = 0, panFrames, seekFrame = 0, seekOrigin = 0, ff = (args) => run(FFMPEG, args), disk, panDirection, panMoves = null,
 }) {
   fromPitch = fromPitch ?? pitch;
   toPitch = toPitch ?? pitch;
@@ -1787,7 +1730,7 @@ async function renderPanPreview(src, out, {
     await runPooled(sampleCount, parallel, (i) => {
       const along = sampleCount <= 1 ? 0 : Math.round((i * (outputFrames - 1)) / (sampleCount - 1));
       const global = index0 + along;
-      const { yaw, pitch: framePitch } = panPose(fromYaw, toYaw, fromPitch, toPitch, global, parentFrames, { curve: panCurve, direction: panDirection, moves: panMoves });
+      const { yaw, pitch: framePitch } = panPose(fromYaw, toYaw, fromPitch, toPitch, global, parentFrames, { direction: panDirection, moves: panMoves });
       const t = direct ? seekTimestamp(seekFrame + along, num, den, seekOrigin) : seekTimestamp(along, num, den);
       return ff([
         '-hide_banner', '-loglevel', 'error', '-y', '-threads', '1', '-filter_threads', '1',
@@ -2003,7 +1946,6 @@ export async function renderFromEdl(src, out, edl, {
       projection: seg.projection,
       bulge: seg.bulge ?? null,
       fov: seg.type === 'hold' ? seg.fov : seg.fromFov,
-      panCurve: seg.panCurve,
       panDirection: seg.panDirection,
       panMoves: seg.panMoves,
       width,
