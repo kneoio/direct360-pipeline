@@ -93,6 +93,7 @@ import {
   projectedFieldOfView, projectionOf, projectionStage, outputSize, FORMATS, FOV_DEFAULT, FOV_RANGES, bulgeOf,
   bulgeReach, hasBulge, sameBulge, strengthOf, frameBase, frameVector, fieldOfView, bulgeWarp, zoomedFov, BULGE_SUPERSAMPLE,
 } from './formats.js';
+import { checkSpec, effectSpec, ffmpegColor, parse as parseFormula, sanitizeSpec, toFfmpeg } from './transitionSpec.js';
 import { viewAngles } from './stabilize.js';
 import { assertFlatEdl, flatFitFilter } from './flatCameras.js';
 import {
@@ -248,14 +249,36 @@ export function sanitizeOwnMove(raw, side) {
   return { dur, ...(moves ? { moves } : {}) };
 }
 
-/** The effects that join two cameras: the new one's picture fades in over the old one's, through black, or wipes over it from the left. */
+/**
+ * The classic effects that join two cameras: the new one's picture fades in over the old one's, through black, or wipes
+ * over it from the left. Each is a transition spec (transitionSpec.js PRESETS); an effect of kind `custom` carries its own.
+ */
 export const EFFECTS = ['blend', 'black', 'wipe'];
+export const CUSTOM_EFFECT = 'custom';
 
-/** `raw` as an effect: how many seconds it reaches before and after its cut, or null. */
+/** The specs that passed checkSpec, by their text: an edit list is read often. */
+const checked = new Map();
+function usableSpec(raw) {
+  const spec = sanitizeSpec(raw);
+  if (!spec) return null;
+  const key = JSON.stringify(spec);
+  if (!checked.has(key)) {
+    if (checked.size > 500) checked.clear();
+    checked.set(key, checkSpec(spec).ok);
+  }
+  return checked.get(key) ? spec : null;
+}
+
+/** `raw` as an effect: how many seconds it reaches before and after its cut (and, for a custom one, its spec and name), or null. */
 export function sanitizeEffect(raw) {
   const [before, after] = [Number(raw?.before), Number(raw?.after)];
-  if (!EFFECTS.includes(raw?.kind) || ![before, after].every((n) => Number.isFinite(n) && n >= 0) || !(before + after > 0)) return null;
-  return { kind: raw.kind, before, after };
+  const custom = raw?.kind === CUSTOM_EFFECT;
+  if (!(EFFECTS.includes(raw?.kind) || custom) || ![before, after].every((n) => Number.isFinite(n) && n >= 0) || !(before + after > 0)) return null;
+  if (!custom) return { kind: raw.kind, before, after };
+  const spec = usableSpec(raw.spec);
+  if (!spec) return null;
+  const name = typeof raw.name === 'string' ? raw.name.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 60) : '';
+  return { kind: CUSTOM_EFFECT, before, after, spec, ...(name ? { name } : {}) };
 }
 
 /** What a pan's `moves` add to `channel` at `x` (0..1) of its length. */
@@ -840,7 +863,7 @@ export function effectAt(entry, floor, next, ranges) {
   if (join < lo - 1e-3 || hi < resume) return null;
   const before = Math.max(0, Math.min(effect.before, join - lo));
   const after = Math.max(0, Math.min(effect.after, hi - resume));
-  return before + after > 1e-3 ? { kind: effect.kind, join, resume, before, after, skipped: Boolean(skip) } : null;
+  return before + after > 1e-3 ? { kind: effect.kind, ...(effect.spec ? { spec: effect.spec } : {}), join, resume, before, after, skipped: Boolean(skip) } : null;
 }
 
 /**
@@ -929,15 +952,16 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     const skip = entry ? skipBefore(entry.t, ranges) : null;
     const effect = entry ? effectAt(entry, floor, edl[i + 1]?.t ?? duration, ranges) : null;
     if (effect) {
-      const { kind, join, resume, before, after } = effect;
+      const { kind, spec, join, resume, before, after } = effect;
+      const named = spec ? { kind, spec } : { kind };
       const part = before / (before + after);
       bar(join - before, false);
       if (effect.skipped) {
-        hold(join - before, join, cur, { side: 'out', kind, x0: 0, x1: part, at: resume, view: view(to) });
+        hold(join - before, join, cur, { side: 'out', ...named, x0: 0, x1: part, at: resume, view: view(to) });
         hold(join, resume, cur);
-        hold(resume, resume + after, to, { side: 'in', kind, x0: part, x1: 1, at: join, view: view(cur) });
+        hold(resume, resume + after, to, { side: 'in', ...named, x0: part, x1: 1, at: join, view: view(cur) });
       } else {
-        hold(join - before, resume + after, cur, { side: 'over', kind, x0: 0, x1: 1, view: view(to) });
+        hold(join - before, resume + after, cur, { side: 'over', ...named, x0: 0, x1: 1, view: view(to) });
       }
       cursor = resume + after;
       cur = to;
@@ -1341,9 +1365,11 @@ function v360Filter(yaw, pitch, hfov, vfov, width, height, { resetRot = false, i
 }
 
 /**
- * A hold's filters and inputs: its `chain`, with an effect's other picture laid over it (`fade`: its file, `kind`, the
- * part `x0`..`x1` of the effect this hold's `total` frames are, the chunk's place `index0` in them), then the overlay and
- * the watermark. Everything is drawn at the middle of each frame, as the web editor's effectDraw.
+ * A hold's filters and inputs: its `chain`, with an effect's other picture mixed into it (`fade`: its file, its `kind` (and
+ * `spec` when custom), the part `x0`..`x1` of the effect this hold's `total` frames are, the chunk's place `index0` in
+ * them), then the overlay and the watermark. Everything is drawn at the middle of each frame, as the web editor's
+ * effectDraw. The mix is the effect's spec (transitionSpec.js): how much of the new picture shows at each point of the
+ * frame at each step p of the effect, as one expression of ffmpeg's blend filter, and a dip colour over it where it has one.
  */
 function holdInputs(src, chain, { start, width, height, threads, watermark, overlay, fade, num, den }) {
   const args = [
@@ -1357,36 +1383,31 @@ function holdInputs(src, chain, { start, width, height, threads, watermark, over
   if (!fade && !watermark) return [...args, '-vf', withOverlay(chain, overlay)];
   let graph = `[0:v]${withOverlay(chain, overlay)}`;
   if (fade) {
+    const spec = effectSpec(fade);
+    if (!spec) throw new Error(`no transition spec for the effect ${fade.kind}`);
     const sec = den / num;
     // The effect's whole length in frames, and the first frame's place in it.
     const whole = fade.total / (fade.x1 - fade.x0);
     const at = fade.x0 * whole + fade.index0 + 0.5;
-    const len = whole * sec;
-    const clock = `settb=1/90000,setpts=(N+${at})*${sec.toFixed(10)}/TB`;
-    const zero = 'setpts=PTS-STARTPTS';
+    // Every picture at its own frame's place, so the pictures that are mixed meet frame for frame; the step p of the effect
+    // is read from that place (blend's T), not from its own frame count.
+    const clock = `settb=1/90000,setpts=N*${sec.toFixed(10)}/TB`;
     // The new camera is the other picture, but in the half after a skip it plays and the old shot lies over it.
     const newOver = fade.side !== 'in';
-    const other = `[${watermark ? 2 : 1}:v]${fade.side === 'over' ? '' : 'loop=loop=-1:size=1:start=0,'}${clock}`;
-    const half = (len / 2).toFixed(8);
-    const out = `fade=t=out:st=0:d=${half}`;
-    const into = `fade=t=in:st=${half}:d=${half}`;
-    let live = `[0:v]${chain}`;
-    let over = '';
-    let still;
-    if (fade.kind === 'black') {
-      // The old picture goes dark by the middle, the new one comes up from it: only one of the two shows.
-      live += `,${clock},${newOver ? out : into},${zero}`;
-      still = `${other},${newOver ? into : out},${zero}[still]`;
-      over = `:enable='${newOver ? 'gte' : 'lt'}(t,${(len / 2 - at * sec).toFixed(8)})'`;
-    } else if (fade.kind === 'wipe') {
-      // Where the other picture shows: the new one left of the line, or the old one right of it.
-      const line = `${width}*(N+${at})/${whole}`;
-      still = `${other},${zero},format=yuv420p[pic];color=black:s=${width}x2:r=${num}/${den},format=gray,geq=lum='255*${newOver ? 'lt' : 'gte'}(X+0.5,${line})',`
-        + `scale=${width}:${height}:flags=neighbor,settb=1/90000,setpts=N*${sec.toFixed(10)}/TB[mask];[pic][mask]alphamerge[still]`;
-    } else {
-      still = `${other},format=yuva420p,fade=t=${newOver ? 'in' : 'out'}:st=0:d=${len.toFixed(8)}:alpha=1,${zero}[still]`;
+    const other = `[${watermark ? 2 : 1}:v]${fade.side === 'over' ? '' : 'loop=loop=-1:size=1:start=0,'}format=yuv420p,${clock}[other]`;
+    const vars = { u: '((X+0.5)/W)', v: '((Y+0.5)/H)', p: `((T/${sec.toFixed(10)}+${at.toFixed(8)})/${whole.toFixed(8)})`, a: (width / height).toFixed(8) };
+    const reveal = `clip(${toFfmpeg(parseFormula(spec.mask), vars)},0,1)`;
+    // The weight of the other picture (above the live one): the reveal where it is the new one, what is left of it where it is the old one.
+    const weight = newOver ? reveal : `(1-${reveal})`;
+    const live = `[0:v]${chain},format=yuv420p,${clock}[live]`;
+    let mixed = `[live][other]blend=all_expr='A*(1-${weight})+B*${weight}'[mixed]`;
+    if (spec.dip) {
+      const amount = `clip(${toFfmpeg(parseFormula(spec.dip.amount), vars)},0,1)`;
+      mixed += `;color=c=${ffmpegColor(spec.dip.color)}:s=${width}x${height}:r=${num}/${den},format=yuv420p,${clock}[dip];`
+        + `[mixed][dip]blend=all_expr='A*(1-${amount})+B*${amount}':shortest=1[dipped]`;
     }
-    graph = `${still};${live}[live];${withOverlay(`[live][still]overlay=0:0:format=yuv420${over},${zero}`, overlay)}`;
+    const zero = 'setpts=PTS-STARTPTS';
+    graph = `${other};${live};${mixed};${withOverlay(`[${spec.dip ? 'dipped' : 'mixed'}]${zero}`, overlay)}`;
   }
   return [...args, '-filter_complex_threads', String(threads), '-filter_complex', watermark ? watermarkOverlay(width, height, `${graph}[base];[base]`) : graph];
 }
