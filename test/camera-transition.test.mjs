@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  MATCH_AT, PAN_KINDS, PLANET_FADE, TRANSITION_MIN, panYawDelta, planSegments, renderFromEdl, sanitizeEdl,
+  MATCH_AT, PAN_KINDS, PLANET_FADE, TRANSITION_MIN, panProgress, panYawDelta, planSegments, renderFromEdl, sanitizeEdl,
   transitionKinds, transitionLayers, transitionWeight,
 } from '../src/edl.js';
 import { frameBase, frameVector, strengthOf } from '../src/formats.js';
@@ -86,6 +86,7 @@ test('between two pictures: a plain pan is a cut, a transition the pair allows i
  * each way, in a landscape and a portrait frame. The picture is one, bent from the first camera into the second
  * (morph.js transitionDirection, each camera at its frame zoom from transitionLayers), followed through the direction
  * it shows at 600 scattered points:
+ * - it is still where a pan starts and ends (no jolt from or into a hold);
  * - it never jolts on the way: how fast the picture moves changes by at most 5% of its top speed per 1/400 of the move;
  * - nothing ever shows twice: it never folds back over itself, and never tears;
  * - a transition takes time even between two cameras aimed the same way.
@@ -165,7 +166,7 @@ function measure(rig, a, b, kind, frame) {
   let own = 0;
   let prev = null;
   for (let i = 0; i <= STEPS; i++) {
-    const p = Math.min(len - 1e-7, i * (len / STEPS)) / len;
+    const p = panProgress(seg.panCurve, Math.min(len - 1e-7, i * (len / STEPS)) / len);
     const aim = {
       yaw: seg.fromYaw + panYawDelta(seg.fromYaw, seg.toYaw, seg.panDirection) * p,
       pitch: seg.fromPitch + (seg.toPitch - seg.fromPitch) * p,
@@ -200,7 +201,8 @@ function measure(rig, a, b, kind, frame) {
   const peak = Math.max(...motion);
   let jolt = 0;
   for (let i = 1; i < motion.length; i++) jolt = Math.max(jolt, Math.abs(motion[i] - motion[i - 1]) / peak);
-  return { len, jolt, folds, tear: tear / own };
+  const ends = Math.max(...motion.slice(0, 2), ...motion.slice(-2)) / peak;
+  return { len, ends, jolt, folds, tear: tear / own };
 }
 
 const MOVES = [];
@@ -227,6 +229,10 @@ function everyMove(check) {
 
 test('every pair of camera kinds can move into each other, each way', () => {
   assert.equal(MOVES.length, 4);
+});
+
+test('a transition eases in and out: the picture is still where it leaves one camera and reaches the next', () => {
+  everyMove((m) => (m.ends > 0.06 ? `moves at ${(m.ends * 100).toFixed(0)}% of its top speed at an end` : null));
 });
 
 test('a transition never jolts: how fast the picture moves changes smoothly all the way', () => {

@@ -12,7 +12,7 @@ const near = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} ${b}`)
 const plan = (panMoves, { speed = 15, yaws = [0, 60], pitches = [0, 0], fovs, projections, extra = {} } = {}) => planSegments(
   [{ t: 0, camera: 1 }, { t: 12, camera: 2, panSpeed: speed, ...(panMoves ? { panMoves } : {}), ...extra }], yaws, pitches, 14, false, null, fovs, { projections },
 ).find((s) => s.type === 'pan');
-const poses = (seg, frames = 241) => Array.from({ length: frames }, (_, n) => panPose(seg.fromYaw, seg.toYaw, seg.fromPitch, seg.toPitch, n, frames, { moves: seg.panMoves, fromFov: seg.fromFov, toFov: seg.toFov, projection: seg.projection }));
+const poses = (seg, frames = 241) => Array.from({ length: frames }, (_, n) => panPose(seg.fromYaw, seg.toYaw, seg.fromPitch, seg.toPitch, n, frames, { curve: seg.panCurve, moves: seg.panMoves, fromFov: seg.fromFov, toFov: seg.toFov, projection: seg.projection }));
 const chunk = (seg) => planChunks([seg], { totalFrames: 60, fps: 30, chunkSeconds: 4 })[0];
 
 test('every move starts and ends exactly on the cameras, each with its own timing', () => {

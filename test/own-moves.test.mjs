@@ -13,7 +13,7 @@ const plan = (edl, { ranges = null, duration = 10, ...opts } = {}) => planSegmen
 const spans = (segs) => segs.map((s) => [s.own ?? s.type, +s.start.toFixed(6), +(s.start + s.dur).toFixed(6)]);
 const open = { dur: 2, moves: { pitch: ramp(80, 50) } };
 const close = { dur: 3, moves: { yaw: ramp(50, 20), zoom: ramp(50, 100) } };
-const poses = (seg, frames = 61) => Array.from({ length: frames }, (_, n) => panPose(seg.fromYaw, seg.toYaw, seg.fromPitch, seg.toPitch, n, frames, { moves: seg.panMoves, fromRoll: seg.fromRoll, toRoll: seg.toRoll, fromFov: seg.fromFov, toFov: seg.toFov, projection: seg.projection }));
+const poses = (seg, frames = 61) => Array.from({ length: frames }, (_, n) => panPose(seg.fromYaw, seg.toYaw, seg.fromPitch, seg.toPitch, n, frames, { curve: seg.panCurve, moves: seg.panMoves, fromRoll: seg.fromRoll, toRoll: seg.toRoll, fromFov: seg.fromFov, toFov: seg.toFov, projection: seg.projection }));
 
 test('an opening move settles on its camera, a closing one ends where it was left', () => {
   const segs = plan([{ t: 0, camera: 1, openMove: open, closeMove: close }]);

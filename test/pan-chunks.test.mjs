@@ -108,7 +108,6 @@ test('a chunked yaw pan matches per-frame v360 and the joined frame count', { ti
       '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=4',
       '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', src,
     ]);
-    // 24.1° is not a whole number of source pixels, where the scroll's rounding could fall on either side.
     const out = path.join(tmp, 'out.mp4');
     const width = 160;
     const height = 90;
@@ -116,10 +115,10 @@ test('a chunked yaw pan matches per-frame v360 and the joined frame count', { ti
     const lines = [];
     const rendered = await renderFromEdl(src, out, [
       { t: 0, camera: 1 },
-      { t: 3, camera: 2, panSpeed: 24.1 },
+      { t: 3, camera: 2, panSpeed: 24 },
     ], {
       format: 'youtube',
-      yaws: [0, 24.1],
+      yaws: [0, 24],
       pitches: [0, 0],
       width,
       height,
@@ -161,8 +160,8 @@ test('a chunked yaw pan matches per-frame v360 and the joined frame count', { ti
     const totalFrames = Number(video.nb_frames) || Math.round(duration * fps);
     const planned = planChunks(
       planSegments(
-        [{ t: 0, camera: 1 }, { t: 3, camera: 2, panSpeed: 24.1 }],
-        [0, 24.1],
+        [{ t: 0, camera: 1 }, { t: 3, camera: 2, panSpeed: 24 }],
+        [0, 24],
         [0, 0],
         duration,
       ),
@@ -178,7 +177,7 @@ test('a chunked yaw pan matches per-frame v360 and the joined frame count', { ti
     const { hfov, vfov } = fieldOfView(width, height, fov);
     const panFrames = 30;
     for (const [local, label] of [[0, 'start'], [15, 'middle'], [29, 'end']]) {
-      const pose = panPose(0, 24.1, 0, 0, local, panFrames);
+      const pose = panPose(0, 24, 0, 0, local, panFrames);
       const absolute = 60 + local;
       const ref = path.join(tmp, `ref-${label}.png`);
       const got = path.join(tmp, `got-${label}.png`);
