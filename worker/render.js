@@ -32,6 +32,7 @@ import { assertOverlayAvailable, OVERLAY_UNAVAILABLE } from '../src/overlayFilte
 import { computeCorrection, decodeOrientation, stabModeValid } from '../src/stabilize.js';
 import { cacheFile, cacheKey, storeProduced, volumeCacheDir } from './volumeCache.js';
 import { uploadBuffer, uploadConfig, uploadFile } from './upload.js';
+import { localSourceId, localSourcePath } from './localSource.js';
 
 const CHUNK = 8 * 1024 * 1024;
 const t0 = Date.now();
@@ -1205,9 +1206,17 @@ async function main() {
     // (D360_SOURCE_CACHE_MAX_GB) every job does, so the next job on the same
     // footage skips the download.
     const partJob = Array.isArray(chunk_range);
+    // A .360 the page handed to this Helper Agent (worker/receive.js) is read where it was stored: no download.
+    const localId = localSourceId(source_url);
     let src;
     let download;
-    if (partJob || volumeCacheDir() || sourceCacheMaxBytes() > 0) {
+    if (localId) {
+      if (task !== 'stitch_proxy') throw new Error(`a file handed over on the computer is only stitched (stitch_proxy), not ${task}`);
+      src = localSourcePath(localId);
+      if (!fs.existsSync(src)) throw new Error(`the file handed over on this computer is no longer there (${src})`);
+      download = { local: true, bytes: fs.statSync(src).size };
+      log(`source handed over on this computer: ${src} (${download.bytes} bytes)`);
+    } else if (partJob || volumeCacheDir() || sourceCacheMaxBytes() > 0) {
       const cached = await cachedSource(source_url, { fallback: path.join(dir, 'source.mp4') });
       releaseCache = cached.release;
       ({ path: src, download } = cached);
@@ -1253,6 +1262,8 @@ async function main() {
       stats.ffmpeg(1);
       log(`preview proxy ${fs.statSync(proxyFile).size} bytes`);
       const proxyUploaded = await stats.timed('upload', () => uploadParts(proxyFile, proxy_upload, 'preview proxy', { cache: true }));
+      // The stitched master is in the cloud now: the handed-over .360 is not needed again.
+      if (localId) fs.rmSync(src, { force: true });
       console.log(JSON.stringify({ proxy: proxyUploaded, ...(sourceUploaded ? { source: sourceUploaded } : {}), telemetry: telemetryOut, download, ...stats.report(download) }));
       return;
     }
