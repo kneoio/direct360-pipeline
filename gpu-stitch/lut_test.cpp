@@ -3,7 +3,7 @@
 #include "lut.h"
 
 static std::vector<uint8_t> src;
-static Profile pr{5952, 1920, 1920, 384};
+static Profile pr = profileFor(5952, 1920);
 
 static float px(int lens, int x, int y) {
   x = x < 0 ? 0 : x >= pr.lensW ? pr.lensW - 1 : x;

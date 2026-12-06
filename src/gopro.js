@@ -1,12 +1,13 @@
 /**
  * GoPro MAX `.360` → one equirectangular MP4.
  *
- * A `.360` holds both lenses as two video tracks in GoPro's equi-angular
- * cubemap, not as a 2:1 sphere. Each track is three cube faces; the side
- * faces still contain an overlap strip that has to be blended. The crop
- * sizes follow https://github.com/baasitsharief/gopro-to-mp4 for the original
- * MAX (4096×1344) and the same proportions for MAX 2 (5952×1920, 1920 faces,
- * 384px stored overlap). `v360` then projects the cubemap to a 2:1
+ * A `.360` holds the sphere as two video tracks in GoPro's equi-angular
+ * cubemap, not as a 2:1 sphere. Each track is three cube faces: a plain
+ * centre face and two side faces that a lens seam runs through. A side face
+ * is stored `overlap` pixels wider than a face: its left half comes from one
+ * lens and its right half from the other, and both halves carry the same
+ * `overlap` columns around the seam. Crossfading those columns gives the face
+ * back at its true width. `v360` then projects the cubemap to a 2:1
  * equirectangular frame so the rest of this server can use it.
  *
  * A file that is already one ~2:1 video is left alone. One other video
@@ -38,35 +39,46 @@ import {
 } from './ffmpegTools.js';
 
 /**
- * Two known dual-lens layouts. `overlap` is the unblended strip stored in the
- * file; half of it is blended, then scaled by 3/2 so the face lands on `face`.
- * Original MAX: 128 → 64 → 96, face 1344. MAX 2: 384 → 192 → 288, face 1920.
+ * Two known dual-lens layouts. A track is side face, centre face, side face,
+ * so `width` is `face * 3 + overlap * 2`. `overlap` is how many columns the
+ * two lenses share at each seam: a side face's extra width, and the shift
+ * between the two copies of the scene on either side of its seam. Measured
+ * at 96 on MAX 2 footage (12 seams in 3 clips); 32 on the original MAX, as
+ * published (paulbourke.net/panorama/gopromax2sphere).
  */
 const PROFILES = [
-  { width: 4096, height: 1344, face: 1344, overlap: 128 },
-  { width: 5952, height: 1920, face: 1920, overlap: 384 },
+  { width: 4096, height: 1344, face: 1344, overlap: 32 },
+  { width: 5952, height: 1920, face: 1920, overlap: 96 },
 ];
 
-function profileFor(width, height) {
+/** The layout of a lens track of this size, or null when it is not a known GoPro MAX track. */
+export function goproProfile(width, height) {
   return PROFILES.find((p) => p.width === width && p.height === height) ?? null;
 }
 
+const profileFor = goproProfile;
+
+/**
+ * A side face has `side` stored columns: lens A in [0, side/2), lens B in
+ * [side/2, side). True column c of the face is A[c] below `keep`, B[c + overlap]
+ * from `keep + overlap` on, and a crossfade of A[c] and B[c + overlap] between.
+ */
 function faceParts(profile) {
-  const blend = profile.overlap / 2;
-  const scaled = blend * 1.5;
-  const slice = (profile.face - scaled) / 2;
-  if (!Number.isInteger(blend) || !Number.isInteger(scaled) || !Number.isInteger(slice)) {
-    throw new Error(`GoPro layout ${profile.width}x${profile.height} does not divide into whole pixels`);
+  const { width, height, face, overlap } = profile;
+  const side = face + overlap;
+  const keep = (face - overlap) / 2;
+  if (width !== side * 2 + face || !Number.isInteger(keep) || keep % 2 || overlap % 2) {
+    throw new Error(`GoPro layout ${width}x${height} does not divide into faces of ${face} and seams of ${overlap}`);
   }
-  return { blend, scaled, slice, face: profile.face, height: profile.height };
+  return { face, overlap, side, keep, height };
 }
 
-function geq(blend) {
-  const d = blend + 1;
-  const expr =
-    `if(between(X, 0, ${blend}), (p((X+${blend}),Y)*(((X+1))/${d}))+(p(X,Y)*((${d}-((X+1)))/${d})), p(X,Y))`;
-  return `geq=lum='${expr}':cb='${expr}':cr='${expr}':a='${expr}'`;
-}
+/**
+ * Lens A's copy of the seam fades out as lens B's fades in, linearly across
+ * the shared columns, each column weighted at its centre, then rounded. Runs
+ * per plane, so the half-width chroma planes fade across their own width.
+ */
+const SEAM_FADE = "blend=all_expr='A+(B-A)*(X+0.5)/W+0.5'";
 
 function videoStreams(info) {
   return (info?.streams || []).filter((s) => s.codec_type === 'video');
@@ -86,17 +98,21 @@ function lensSources(index, frames, label) {
   return { head, srcs };
 }
 
-/** Side faces: three slices with the overlap blended down the middle. */
+/**
+ * A side face back at its true width: lens A up to the seam, the shared
+ * columns crossfaded from A to B, then lens B. No column is scaled.
+ */
 function blendedFace(srcs, name, x, parts) {
-  const { slice, blend, scaled, height } = parts;
-  const overlap = blend * 2;
-  const [left, overlapSrc, right] = srcs;
+  const { keep, overlap, height } = parts;
+  const [left, seamSrc, right] = srcs;
   return [
-    `[${left}]crop=${slice}:${height}:x=${x}:y=0,format=yuvj420p[${name}_l]`,
-    `[${overlapSrc}]crop=${overlap}:${height}:x=${x + slice}:y=0,format=yuvj420p,${geq(blend)},crop=${blend}:${height}:x=0:y=0,format=yuvj420p,scale=${scaled}:${height}[${name}_o]`,
-    `[${right}]crop=${slice}:${height}:x=${x + slice + overlap}:y=0,format=yuvj420p[${name}_r]`,
-    `[${name}_l][${name}_o]hstack[${name}_lo]`,
-    `[${name}_lo][${name}_r]hstack[${name}]`,
+    `[${left}]crop=${keep}:${height}:x=${x}:y=0,format=yuvj420p[${name}_l]`,
+    `[${seamSrc}]crop=${overlap * 2}:${height}:x=${x + keep}:y=0,format=yuvj420p,split[${name}_sa][${name}_sb]`,
+    `[${name}_sa]crop=${overlap}:${height}:x=0:y=0[${name}_a]`,
+    `[${name}_sb]crop=${overlap}:${height}:x=${overlap}:y=0[${name}_b]`,
+    `[${name}_a][${name}_b]${SEAM_FADE}[${name}_o]`,
+    `[${right}]crop=${keep}:${height}:x=${x + keep + overlap * 2}:y=0,format=yuvj420p[${name}_r]`,
+    `[${name}_l][${name}_o][${name}_r]hstack=3[${name}]`,
   ].join(';');
 }
 
@@ -111,7 +127,7 @@ function plainFace(src, name, parts, x) {
  */
 export function eacToEquirectFilter(frontIndex, backIndex, profile, frames = null) {
   const parts = faceParts(profile);
-  const centerX = parts.slice * 2 + parts.blend * 2;
+  const centerX = parts.side;
   const rightX = centerX + parts.face;
   const outW = parts.face * 3;
   const outH = outW / 2;

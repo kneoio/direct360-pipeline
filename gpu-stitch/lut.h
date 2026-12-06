@@ -17,16 +17,18 @@ struct Entry {
   int lens;    // 0 front, 1 back
 };
 
+// A track is side face, centre face, side face. A side face is stored `overlap` columns wider than a face:
+// lens A in its left half, lens B in its right half, both carrying the `overlap` columns around the seam.
+// The same layout as PROFILES in src/gopro.js: 96 measured on MAX 2, 32 published for the original MAX.
 struct Profile {
   int lensW, lensH, face, overlap;
-  int blend() const { return overlap / 2; }
-  int scaled() const { return blend() * 3 / 2; }
-  int slice() const { return (face - scaled()) / 2; }
+  int side() const { return face + overlap; }
+  int keep() const { return (face - overlap) / 2; }  // columns taken from one lens alone before the crossfade
 };
 
 inline Profile profileFor(int w, int h) {
-  if (w == 5952 && h == 1920) return {5952, 1920, 1920, 384};
-  if (w == 4096 && h == 1344) return {4096, 1344, 1344, 128};
+  if (w == 5952 && h == 1920) return {5952, 1920, 1920, 96};
+  if (w == 4096 && h == 1344) return {4096, 1344, 1344, 32};
   throw std::runtime_error("unknown lens size " + std::to_string(w) + "x" + std::to_string(h));
 }
 
@@ -54,7 +56,7 @@ inline std::vector<uint16_t> v360Ramp(const std::vector<uint16_t> &ramp, int w, 
 
 // `sub` is 1 for luma and 2 for chroma.
 inline std::vector<Entry> buildLut(const Profile &pr, int sub) {
-  const int face = pr.face / sub, blend = pr.blend() / sub, scaled = pr.scaled() / sub, slice = pr.slice() / sub;
+  const int face = pr.face / sub, overlap = pr.overlap / sub, keep = pr.keep() / sub;
   const int w = face * 3, h = face * 2, ow = face * 3, oh = ow / 2;
   const float kx = 10, ky = 16;
   std::vector<uint16_t> rx((size_t)w * h), ry((size_t)w * h);
@@ -66,7 +68,6 @@ inline std::vector<Entry> buildLut(const Profile &pr, int sub) {
   auto xl = v360Ramp(rx, w, h, ow, oh, "linear"), xn = v360Ramp(rx, w, h, ow, oh, "near");
   auto yl = v360Ramp(ry, w, h, ow, oh, "linear"), yn = v360Ramp(ry, w, h, ow, oh, "near");
   std::vector<Entry> lut((size_t)ow * oh);
-  const int shift = 2 * blend - scaled;
   for (size_t i = 0; i < lut.size(); i++) {
     // Across a cube-face edge the linear ramp mixes unrelated faces, and near is right there.
     float ex = std::fabs((float)xl[i] - xn[i]) / kx > 1.5f ? xn[i] / kx : xl[i] / kx;
@@ -74,17 +75,19 @@ inline std::vector<Entry> buildLut(const Profile &pr, int sub) {
     Entry e{};
     e.lens = ey >= face ? 1 : 0;
     e.y = e.lens ? ey - face : ey;
-    float base = 0, rel = -1;
-    if (ex < face) rel = ex;
-    else if (ex >= 2 * face) { base = 2 * face + shift; rel = ex - 2 * face; }
-    if (rel < 0) e.x = ex + shift;
-    else if (rel < slice) e.x = base + rel;
-    else if (rel >= slice + scaled) e.x = base + rel + shift;
-    else {
-      float t = (rel - slice) * blend / (float)scaled;
-      e.x = base + slice + t;
-      e.x2 = base + slice + blend + t;
-      e.w = (t + 1) / (blend + 1);
+    if (ex >= face && ex < 2 * face) {
+      e.x = ex + overlap;  // centre face, after the left side face's extra columns
+    } else {
+      // Side face: true column `rel` is lens A below the seam, lens B (stored `overlap` further on) above it,
+      // and between them a linear crossfade weighted at each column's centre, as SEAM_FADE in src/gopro.js.
+      const float base = ex < face ? 0 : 2 * face + overlap, rel = ex < face ? ex : ex - 2 * face;
+      if (rel < keep) e.x = base + rel;
+      else if (rel >= keep + overlap) e.x = base + rel + overlap;
+      else {
+        e.x = base + rel;
+        e.x2 = base + rel + overlap;
+        e.w = std::fmin(1.f, std::fmax(0.f, (rel - keep + 0.5f) / overlap));
+      }
     }
     lut[i] = e;
   }

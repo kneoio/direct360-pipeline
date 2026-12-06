@@ -18,11 +18,11 @@ read -r A B < <(ffprobe -v error -select_streams v -show_entries stream=index,co
 FPS=$(ffprobe -v error -select_streams v:0 -show_entries stream=avg_frame_rate -of csv=p=0 "$SRC")
 FRAMES=$(python3 -c "n,d='$FPS'.split('/');print(round($SECONDS_ARG*int(n)/int(d)))")
 FACE=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$SRC")
-OVER=$([ "$FACE" = 1920 ] && echo 384 || echo 128)
-BLEND=$((OVER / 2)); SCALED=$((BLEND * 3 / 2)); SLICE=$(((FACE - SCALED) / 2)); CX=$((SLICE * 2 + BLEND * 2)); RX=$((CX + FACE)); OW=$((FACE * 3)); OH=$((OW / 2)); D=$((BLEND + 1))
-EXPR="if(between(X,0,$BLEND),(p((X+$BLEND),Y)*(((X+1))/$D))+(p(X,Y)*(($D-((X+1)))/$D)),p(X,Y))"
-GEQ="geq=lum='$EXPR':cb='$EXPR':cr='$EXPR'"
-side() { echo "[$1]crop=$SLICE:$FACE:x=$3:y=0,format=yuvj420p[$2l];[$1b]crop=$((BLEND * 2)):$FACE:x=$(($3 + SLICE)):y=0,format=yuvj420p,$GEQ,crop=$BLEND:$FACE:x=0:y=0,format=yuvj420p,scale=$SCALED:$FACE[$2o];[$1c]crop=$SLICE:$FACE:x=$(($3 + SLICE + BLEND * 2)):y=0,format=yuvj420p[$2r];[$2l][$2o][$2r]hstack=3[$2]"; }
+# Same graph as eacToEquirectFilter in src/gopro.js: a side face is lens A, the shared seam columns crossfaded, lens B.
+OVER=$([ "$FACE" = 1920 ] && echo 96 || echo 32)
+KEEP=$(((FACE - OVER) / 2)); CX=$((FACE + OVER)); RX=$((CX + FACE)); OW=$((FACE * 3)); OH=$((OW / 2))
+FADE="blend=all_expr='A+(B-A)*(X+0.5)/W+0.5'"
+side() { echo "[$1]crop=$KEEP:$FACE:x=$3:y=0,format=yuvj420p[$2l];[$1b]crop=$((OVER * 2)):$FACE:x=$(($3 + KEEP)):y=0,format=yuvj420p,split[$2sa][$2sb];[$2sa]crop=$OVER:$FACE:x=0:y=0[$2a];[$2sb]crop=$OVER:$FACE:x=$OVER:y=0[$2b];[$2a][$2b]$FADE[$2o];[$1c]crop=$KEEP:$FACE:x=$(($3 + KEEP + OVER * 2)):y=0,format=yuvj420p[$2r];[$2l][$2o][$2r]hstack=3[$2]"; }
 lens() { echo "[0:$1]trim=end_frame=$FRAMES,setpts=PTS-STARTPTS,split=7[$2a][$2ab][$2ac][$2d][$2e][$2eb][$2ec];$(side $2a $2L 0);[$2d]crop=$FACE:$FACE:$CX:0[$2C];$(side $2e $2R $RX);[$2L][$2C][$2R]hstack=3[$2]"; }
 GRAPH="$(lens "$A" f);$(lens "$B" k);[f][k]vstack[eac];[eac]v360=input=eac:output=equirect:interp=cubic:w=$OW:h=$OH:yaw=0:pitch=0:roll=0[out]"
 
