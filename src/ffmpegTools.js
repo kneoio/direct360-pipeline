@@ -350,6 +350,16 @@ export function audioOffsetSec(videoStream, audioStream) {
  */
 export const AUDIO_JOIN_FADE_SEC = 0.025;
 
+/** atempo steps that make `tempo` (0.25..4), each in the 0.5..2 every ffmpeg takes. */
+export function tempoSteps(tempo) {
+  if (Math.abs(tempo - 1) < 1e-6) return [];
+  return tempo < 0.5 || tempo > 2 ? [Math.sqrt(tempo), Math.sqrt(tempo)] : [tempo];
+}
+
+/**
+ * Cuts are `{ start, end }` in source seconds, played one after another with a short fade where they meet. A cut with
+ * `out` is sped up or slowed down to last that many seconds (pitch kept); a `join` cut goes on its sound without a fade.
+ */
 function audioCutsGraph(cuts, offset) {
   const n = cuts.length;
   const fade = AUDIO_JOIN_FADE_SEC;
@@ -357,8 +367,13 @@ function audioCutsGraph(cuts, offset) {
   const graph = [`[0:a:0]${align}asplit=${n}${cuts.map((_, i) => `[s${i}]`).join('')}`];
   cuts.forEach((cut, i) => {
     const chain = [`atrim=start=${cut.start.toFixed(6)}:end=${cut.end.toFixed(6)}`, 'asetpts=PTS-STARTPTS'];
-    if (i > 0) chain.push(`afade=t=in:st=0:d=${fade}`);
-    if (i < n - 1) chain.push(`afade=t=out:st=${(cut.end - cut.start - fade).toFixed(6)}:d=${fade}`);
+    const length = cut.out ?? cut.end - cut.start;
+    if (cut.out != null) {
+      for (const step of tempoSteps(Math.min(4, Math.max(0.25, (cut.end - cut.start) / cut.out)))) chain.push(`atempo=${step.toFixed(6)}`);
+      chain.push(`apad=whole_dur=${cut.out.toFixed(6)}`, `atrim=end=${cut.out.toFixed(6)}`, 'asetpts=PTS-STARTPTS');
+    }
+    if (i > 0 && !cut.join) chain.push(`afade=t=in:st=0:d=${fade}`);
+    if (i < n - 1 && !cuts[i + 1].join) chain.push(`afade=t=out:st=${(length - fade).toFixed(6)}:d=${fade}`);
     graph.push(`[s${i}]${chain.join(',')}[c${i}]`);
   });
   graph.push(`${cuts.map((_, i) => `[c${i}]`).join('')}concat=n=${n}:v=0:a=1[aout]`);
@@ -369,7 +384,7 @@ export function audioExtractArgs({ src, out, offsetSec = 0, duration = null, cop
   const offset = Number(offsetSec) || 0;
   const args = ['-hide_banner', '-loglevel', 'error', '-y', ...reconnectArgs(src)];
   if (offset < -0.0005) args.push('-ss', (-offset).toFixed(6));
-  if (cuts?.length > 1) {
+  if (cuts?.length > 1 || cuts?.some((cut) => cut.out != null)) {
     args.push('-i', src, '-vn', '-filter_complex', audioCutsGraph(cuts, offset), '-map', '[aout]', '-c:a', 'aac', '-b:a', '192k', out);
     return args;
   }

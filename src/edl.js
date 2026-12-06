@@ -279,17 +279,67 @@ export function sanitizeEffect(raw) {
   return { kind: CUSTOM_EFFECT, before, after, spec, ...(name ? { name } : {}) };
 }
 
-/** What a pan's `moves` add to `channel` at `x` (0..1) of its length. */
-export function moveAt(moves, channel, x) {
-  const curve = moves?.[channel];
-  if (!curve) return 0;
+/** The level of `curve` at `x` (0..1). */
+function levelAt(curve, x) {
   const { xs, levels } = curveTable(curve);
   let j = 1;
   x = Math.min(1, Math.max(0, x));
   while (j < xs.length - 1 && xs[j] <= x) j++;
   const width = xs[j] - xs[j - 1];
-  const level = width > 0 ? levels[j - 1] + ((levels[j] - levels[j - 1]) * (x - xs[j - 1])) / width : levels[j];
-  return ((level - MOVE_REST) / MOVE_REST) * MOVE_REACH[channel];
+  return width > 0 ? levels[j - 1] + ((levels[j] - levels[j - 1]) * (x - xs[j - 1])) / width : levels[j];
+}
+
+/** What a pan's `moves` add to `channel` at `x` (0..1) of its length. */
+export function moveAt(moves, channel, x) {
+  const curve = moves?.[channel];
+  if (!curve) return 0;
+  return ((levelAt(curve, x) - MOVE_REST) / MOVE_REST) * MOVE_REACH[channel];
+}
+
+/**
+ * A shot's speed ramp (`shotSpeed`): a curve over the shot of how fast its video plays. Level 50 is real time, every
+ * SPEED_DOUBLING levels above it twice as fast and below it half as fast: 0 is a quarter of the speed, 100 four times it.
+ * The sound follows the speed. The web editor's plan.js is the same.
+ */
+export const SPEED_REST = 50;
+export const SPEED_DOUBLING = 25;
+
+/** `raw` as a speed ramp, or null when it has none (any curve that never leaves 50). */
+export function sanitizeShotSpeed(raw) {
+  const curve = curvePoints(raw);
+  return curve && curve.some((p) => p.level !== SPEED_REST || p.slope) ? curve : null;
+}
+
+/** How fast a speed ramp plays at `x` (0..1) of its shot: 1 is real time. */
+export function speedAt(curve, x) {
+  return curve ? 2 ** ((levelAt(curve, x) - SPEED_REST) / SPEED_DOUBLING) : 1;
+}
+
+/** A ramp is measured in pieces this many source frames long; inside one the speed is even. */
+export const RAMP_STEP = 8;
+
+/**
+ * Where a ramped shot of `frames` source frames is in the output: `at(u)` the output frames before its source frame `u`
+ * (fractional, straight between the pieces' ends), `back(k)` the source frame (fractional) shown `k` output frames in.
+ */
+export function rampTable(curve, frames) {
+  const knots = [0];
+  for (let u = 0; u < frames; u += RAMP_STEP) {
+    const width = Math.min(RAMP_STEP, frames - u);
+    knots.push(knots.at(-1) + width / speedAt(curve, (u + width / 2) / frames));
+  }
+  const piece = (u) => Math.min(knots.length - 2, Math.max(0, Math.floor(u / RAMP_STEP)));
+  const widthOf = (m) => Math.min(RAMP_STEP, frames - m * RAMP_STEP);
+  const at = (u) => {
+    const m = piece(u);
+    return knots[m] + ((knots[m + 1] - knots[m]) * (u - m * RAMP_STEP)) / widthOf(m);
+  };
+  const back = (k) => {
+    let m = 0;
+    while (m < knots.length - 2 && knots[m + 1] <= k) m++;
+    return m * RAMP_STEP + ((k - knots[m]) * widthOf(m)) / (knots[m + 1] - knots[m]);
+  };
+  return { knots, at, back, widthOf };
 }
 
 /** 'left' or 'right' as given, else null (the short way). */
@@ -762,6 +812,8 @@ export function sanitizeEdl(edl, cameraCount) {
     const entry = { t, camera };
     const shotMoves = sanitizeShotMoves(raw?.shotMoves);
     if (shotMoves) entry.shotMoves = shotMoves;
+    const shotSpeed = sanitizeShotSpeed(raw?.shotSpeed);
+    if (shotSpeed) entry.shotSpeed = shotSpeed;
     const pan = Number(raw?.panSpeed);
     const effect = sanitizeEffect(raw?.effect);
     if (effect) entry.effect = effect;
@@ -877,7 +929,8 @@ export function effectAt(entry, floor, next, ranges) {
  * it; right after a skip two holds, up to the skip ('out': the old camera plays, the other shot is its first frame) and
  * from its end ('in': the new camera plays, the other shot is the old one's last frame), so the output keeps its length
  * and its sound, and nothing skipped is shown. `x0` and `x1` say which part of the effect a hold is.
- * A bar's shot that moves (shotOf) is a pan from its camera to itself, `own` 'shot', over the whole shot.
+ * A bar's shot that moves (shotOf) is a pan from its camera to itself, `own` 'shot', over the whole shot. A shot with a
+ * speed ramp (`shotSpeed`) carries it as `speed`.
  */
 export function planSegments(edl, cameras, pitches, duration, flat = false, rolls = null, fovs = null, { withCameras = false, projections = null, bulges = null, ranges = null } = {}) {
   if (flat) {
@@ -933,8 +986,11 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     // The bar's shot from the cursor to `end`: its camera, moved by its curves.
     const bar = (end) => {
       const shot = shotOf(edl[i - 1].shotMoves, cursor, end, cur);
+      const speed = end - cursor > 1e-3 ? sanitizeShotSpeed(edl[i - 1].shotSpeed) : null;
+      const count = segments.length;
       if (shot) move(shot, 'shot', cur);
       else hold(cursor, end, cur);
+      if (speed && segments.length > count) segments.at(-1).speed = speed;
       cursor = end;
     };
     // v360's output cannot change while it runs, and pannini has no runtime zoom: those moves are cuts, unless the
@@ -1119,62 +1175,45 @@ const fovMovesOf = (seg) => Math.abs((seg.toFov ?? FOV_DEFAULT) - (seg.fromFov ?
  * boundary, so a later concat neither repeats nor drops a frame. A pan
  * chunk's `index0` is its first frame inside the pan, which is what the ease
  * is evaluated at; a range that starts inside a pan keeps the pan's own ease.
- * `outFrame` is the chunk's first frame in the output.
+ * `outFrame` is the chunk's first frame in the output. A shot with a speed ramp (`speed`) is cut in output frames, each
+ * chunk with its `ramp` (rampOf): its `frames` are output frames, its `index0` and `seekFrame` its first source frame.
  */
 export function planChunks(segments, { totalFrames, fps, chunkSeconds, ranges = [{ fromFrame: 0, toFrame: totalFrames }] }) {
   const chunkFrames = Math.max(1, Math.round(chunkSeconds * fps));
+  const rampFrames = Math.max(1, Math.min(chunkFrames, Math.round(RAMP_CHUNK_SEC * fps)));
+  const soundFrames = Math.max(1, Math.round(RAMP_SOUND_SEC * fps));
   const chunks = [];
-  const outBase = [];
-  let kept = 0;
-  for (const range of ranges) {
-    outBase.push(kept);
-    kept += range.toFrame - range.fromFrame;
-  }
+  // Chunks come in the output's order: each starts where the one before ends.
+  let out = 0;
   let frame = 0;
   segments.forEach((seg, segIndex) => {
     const end = segIndex === segments.length - 1
       ? totalFrames
       : Math.min(totalFrames, Math.max(frame + 1, Math.round((seg.end ?? seg.start + seg.dur) * fps)));
     const segFrames = Math.max(0, end - frame);
-    ranges.forEach((range, rangeIndex) => {
+    const table = seg.speed && segFrames > 0 ? rampTable(seg.speed, segFrames) : null;
+    ranges.forEach((range) => {
       let offset = Math.max(0, range.fromFrame - frame);
       let left = Math.max(0, Math.min(end, range.toFrame) - frame - offset);
+      const push = (fields) => {
+        chunks.push({ ...common(seg, segIndex, segFrames, totalFrames, fps), ...fields, outFrame: out });
+        out += fields.frames;
+      };
+      if (table) {
+        if (left <= 0) return;
+        const [a, b] = [offset, offset + left];
+        const last = Math.round(table.at(b));
+        for (let k = Math.round(table.at(a)); k < last;) {
+          const n = Math.min(rampFrames, last - k);
+          const ramp = rampOf(table, k, n, a, b, soundFrames);
+          push({ index0: ramp.j0, seekFrame: frame + ramp.j0, frames: n, ramp });
+          k += n;
+        }
+        return;
+      }
       while (left > 0) {
         const n = Math.min(chunkFrames, left);
-        chunks.push({
-          type: seg.type,
-          yaw: seg.yaw,
-          pitch: seg.pitch,
-          fromYaw: seg.fromYaw,
-          toYaw: seg.toYaw,
-          fromPitch: seg.fromPitch,
-          toPitch: seg.toPitch,
-          roll: seg.roll,
-          fov: seg.fov,
-          fromRoll: seg.fromRoll,
-          toRoll: seg.toRoll,
-          fromFov: seg.fromFov,
-          toFov: seg.toFov,
-          panCurve: seg.panCurve,
-          panDirection: seg.panDirection,
-          panMoves: seg.panMoves,
-          ...(seg.blend ? { blend: seg.blend, toProjection: seg.toProjection, ...(seg.toBulge ? { toBulge: seg.toBulge } : {}) } : {}),
-          yawOnly: Boolean(seg.flat) || (seg.type === 'pan' && !seg.blend
-            && !pitchMovesOf(seg)
-            && !rollMovesOf(seg)
-            && !fovMovesOf(seg)),
-          flat: Boolean(seg.flat),
-          // The other shot of an effect over a skip is one frame of it: the first after the skip, or the last before it.
-          ...(seg.fade?.side === 'over' ? { fade: seg.fade } : seg.fade ? { fade: { ...seg.fade, frame: Math.max(0, Math.min(totalFrames, Math.round(seg.fade.at * fps)) - (seg.fade.side === 'in' ? 1 : 0)) } } : {}),
-          projection: seg.projection,
-          ...(seg.bulge ? { bulge: seg.bulge } : {}),
-          segIndex,
-          index0: offset,
-          panFrames: segFrames,
-          seekFrame: frame + offset,
-          outFrame: outBase[rangeIndex] + frame + offset - range.fromFrame,
-          frames: n,
-        });
+        push({ index0: offset, seekFrame: frame + offset, frames: n });
         offset += n;
         left -= n;
       }
@@ -1182,6 +1221,138 @@ export function planChunks(segments, { totalFrames, fps, chunkSeconds, ranges = 
     frame = end;
   });
   return chunks;
+}
+
+/** A ramped chunk is at most this many seconds of output. */
+export const RAMP_CHUNK_SEC = 4;
+/** The sound of a ramped shot is sped up or slowed down in pieces about this many seconds of output long. */
+export const RAMP_SOUND_SEC = 0.5;
+
+/** A number as it is written into a filter, and read back the same way. */
+const written = (x) => Number(x.toPrecision(12));
+
+/**
+ * A ramped chunk of `n` output frames from output frame `k0` of its shot (`table`: rampTable), kept from source frame `a`
+ * to `b` of it. `j0` is its first source frame. ffmpeg gives each source frame `u` (N = u - j0) its output frame
+ * max(0, ceil(at(u) - k0)), `terms` straight pieces of that; the output frame shows the last source frame at or before
+ * it (`picks`). `at` is where each output frame is in the source (fractional, for the camera's moves), `sound` its sound
+ * in pieces of `soundFrames` output frames, all from j0.
+ */
+function rampOf(table, k0, n, a, b, soundFrames) {
+  const lift = (u) => Math.ceil(table.at(u) - k0 - 1e-6);
+  let j0 = a;
+  while (j0 + 1 < b && lift(j0 + 1) <= 0) j0++;
+  const terms = [];
+  for (let m = Math.floor(j0 / RAMP_STEP); m < table.knots.length - 1; m++) {
+    const slope = (table.knots[m + 1] - table.knots[m]) / table.widthOf(m);
+    const lo = Math.max(0, m * RAMP_STEP - j0);
+    const done = table.knots[m] - k0 > n + 1 || m === table.knots.length - 2;
+    terms.push({ lo, hi: done ? null : m * RAMP_STEP + table.widthOf(m) - 1 - j0, c0: written(table.knots[m] - k0 + slope * (j0 - m * RAMP_STEP)), c1: written(slope) });
+    if (done) break;
+  }
+  const q = (N) => {
+    const term = terms.find((t) => N >= t.lo && (t.hi == null || N <= t.hi));
+    return Math.max(0, Math.ceil(term.c0 + term.c1 * N - 1e-6));
+  };
+  const picks = [];
+  for (let t = 0, N = 0; t < n; t++) {
+    while (q(N + 1) <= t) N++;
+    picks.push(N);
+  }
+  const clamp = (u) => Math.min(b - 1, Math.max(a, u));
+  const at = Array.from({ length: n }, (_, t) => clamp(table.back(k0 + t)) - j0);
+  const sound = [];
+  for (let t = 0; t < n; t += soundFrames) {
+    const frames = Math.min(soundFrames, n - t);
+    sound.push({ from: Math.min(b, Math.max(a, table.back(k0 + t))) - j0, to: Math.min(b, Math.max(a, table.back(k0 + t + frames))) - j0, frames });
+  }
+  return { j0, terms, picks, at, sound };
+}
+
+/** What every chunk of `seg` carries. */
+function common(seg, segIndex, segFrames, totalFrames, fps) {
+  return {
+    type: seg.type,
+    yaw: seg.yaw,
+    pitch: seg.pitch,
+    fromYaw: seg.fromYaw,
+    toYaw: seg.toYaw,
+    fromPitch: seg.fromPitch,
+    toPitch: seg.toPitch,
+    roll: seg.roll,
+    fov: seg.fov,
+    fromRoll: seg.fromRoll,
+    toRoll: seg.toRoll,
+    fromFov: seg.fromFov,
+    toFov: seg.toFov,
+    panCurve: seg.panCurve,
+    panDirection: seg.panDirection,
+    panMoves: seg.panMoves,
+    ...(seg.blend ? { blend: seg.blend, toProjection: seg.toProjection, ...(seg.toBulge ? { toBulge: seg.toBulge } : {}) } : {}),
+    yawOnly: Boolean(seg.flat) || (seg.type === 'pan' && !seg.blend
+      && !pitchMovesOf(seg)
+      && !rollMovesOf(seg)
+      && !fovMovesOf(seg)),
+    flat: Boolean(seg.flat),
+    // The other shot of an effect over a skip is one frame of it: the first after the skip, or the last before it.
+    ...(seg.fade?.side === 'over' ? { fade: seg.fade } : seg.fade ? { fade: { ...seg.fade, frame: Math.max(0, Math.min(totalFrames, Math.round(seg.fade.at * fps)) - (seg.fade.side === 'in' ? 1 : 0)) } } : {}),
+    projection: seg.projection,
+    ...(seg.bulge ? { bulge: seg.bulge } : {}),
+    segIndex,
+    panFrames: segFrames,
+  };
+}
+
+/**
+ * The sound of `chunks` (planChunks) as audioExtractArgs' cuts, in source seconds at `fps`: what plays at its own speed
+ * in as few cuts as it can, a ramp's sound in its pieces, each with its length in the output (`out`). A cut that goes
+ * on where the one before ends is `join`: no fade between them.
+ */
+export function soundCuts(chunks, fps) {
+  const cuts = [];
+  for (const chunk of chunks) {
+    const pieces = chunk.ramp
+      ? chunk.ramp.sound.map((p) => ({ from: chunk.seekFrame + p.from, to: chunk.seekFrame + p.to, frames: p.frames }))
+      : [{ from: chunk.seekFrame, to: chunk.seekFrame + chunk.frames, frames: chunk.frames }];
+    for (const piece of pieces) {
+      if (!(piece.frames > 0)) continue;
+      const last = cuts.at(-1);
+      const join = Boolean(last) && Math.abs(last.to - piece.from) < 1e-6;
+      if (join && !chunk.ramp && !last.ramped) {
+        last.to = piece.to;
+        last.frames += piece.frames;
+        continue;
+      }
+      cuts.push({ ...piece, ramped: Boolean(chunk.ramp), join });
+    }
+  }
+  return cuts.map((c) => ({ start: c.from / fps, end: c.to / fps, ...(c.ramped ? { out: c.frames / fps } : {}), ...(c.join ? { join: true } : {}) }));
+}
+
+/**
+ * Where source seconds land in the output of `segments` (planSegments) kept in `ranges` (keptFrameRanges) at `fps`, when
+ * a shot has a speed ramp: `toOutput(t)`, straight between the pieces the render plays (soundCuts), a skipped second
+ * where its skip is. Null without a ramp: then the output is the kept ranges back to back.
+ */
+export function outputClock(segments, { totalFrames, fps, ranges }) {
+  if (!segments.some((seg) => seg.speed)) return null;
+  const pieces = [];
+  let out = 0;
+  for (const cut of soundCuts(planChunks(segments, { totalFrames, fps, chunkSeconds: totalFrames / fps + 1, ranges }), fps)) {
+    const len = cut.out ?? cut.end - cut.start;
+    pieces.push({ start: cut.start, end: cut.end, out, len });
+    out += len;
+  }
+  return {
+    total: out,
+    toOutput(t) {
+      for (const p of pieces) {
+        if (t <= p.start) return p.out;
+        if (t < p.end) return p.out + ((t - p.start) * p.len) / (p.end - p.start);
+      }
+      return out;
+    },
+  };
 }
 
 /**
@@ -1361,6 +1532,16 @@ function v360Filter(yaw, pitch, hfov, vfov, width, height, { resetRot = false, i
  * effectDraw. The mix is the effect's spec (transitionSpec.js): how much of the new picture shows at each point of the
  * frame at each step p of the effect, as one expression of ffmpeg's blend filter, and a dip colour over it where it has one.
  */
+/**
+ * The filters that play a ramped chunk (rampOf) at its speed: each source frame stamped with its output frame, and one
+ * frame out for every output frame, the last source frame at or before it. Empty for a chunk without a ramp.
+ */
+export function retimeFilter(ramp, num, den) {
+  if (!ramp) return '';
+  const sum = ramp.terms.map(({ lo, hi, c0, c1 }) => `${hi == null ? `gte(N,${lo})` : `between(N,${lo},${hi})`}*((${c0})+(${c1})*N)`).join('+');
+  return `setpts='max(0,ceil(${sum}-0.000001))*${den}/${num}/TB',fps=${num}/${den},`;
+}
+
 function holdInputs(src, chain, { start, width, height, threads, watermark, overlay, fade, num, den }) {
   const args = [
     '-hide_banner', '-loglevel', 'error', '-y',
@@ -1433,8 +1614,8 @@ async function renderFlatHold(src, out, { start, srcW, srcH, width, height, pres
   await ff(args, 'heavy');
 }
 
-async function renderHold(src, out, { start, yaw, pitch, roll = 0, hfov, vfov, projection, fov, bulge = null, width, height, preset, crf, threads = 2, watermark = false, overlay = null, fade = null, frames, num, den, ff = (args) => run(FFMPEG, args) }) {
-  const chain = `${v360Filter(yaw, pitch, hfov, vfov, width, height, { roll, projection, fov, bulge })},setpts=PTS-STARTPTS`;
+async function renderHold(src, out, { start, yaw, pitch, roll = 0, hfov, vfov, projection, fov, bulge = null, width, height, preset, crf, threads = 2, watermark = false, overlay = null, fade = null, frames, num, den, retime = '', ff = (args) => run(FFMPEG, args) }) {
+  const chain = `${retime}${v360Filter(yaw, pitch, hfov, vfov, width, height, { roll, projection, fov, bulge })},setpts=PTS-STARTPTS`;
   const args = holdInputs(src, chain, { start, width, height, threads, watermark, overlay, fade, num, den });
   args.push(...x264Args({ threads, preset, crf, num, den, frames }), out);
   await ff(args, 'heavy');
@@ -1450,19 +1631,20 @@ async function renderHold(src, out, { start, yaw, pitch, roll = 0, hfov, vfov, p
 async function renderYawPan(src, out, {
   start, frames, index0, panFrames, fromYaw, toYaw, pitch, roll = 0, hfov, vfov, projection, fov, bulge = null, width, height,
   preset, crf, threads = 2, watermark = false, overlay = null, num, den, ff, tmp, chunkIndex, panCurve, panDirection, panMoves = null, srcW,
+  retime = '', at = (n) => n,
 }) {
   const extra = { curve: panCurve, direction: panDirection, moves: panMoves };
-  const pose0 = panPose(fromYaw, toYaw, pitch, pitch, index0, panFrames, extra);
+  const poseAt = (n) => panPose(fromYaw, toYaw, pitch, pitch, index0 + at(n), panFrames, extra);
+  const pose0 = poseAt(0);
   const cmdFile = path.join(tmp, `scroll-${chunkIndex}.cmd`);
-  const poseAt = (n) => panPose(fromYaw, toYaw, pitch, pitch, index0 + n, panFrames, extra);
   const blur = blurFilters(panBlurPixels(poseAt, frames, { fps: num / (den || 1), fromFov: fov, toFov: fov, width, height, srcWidth: srcW }), path.join(tmp, `blur-${chunkIndex}.cmd`), { num, den });
   const aim = blur ? blurScroll(pose0.yaw) : { hpos: 0, yaw: pose0.yaw };
   let shift = blur ? `scroll=horizontal=0:hpos=${aim.hpos.toFixed(8)},${blur}` : '';
   if (frames > 1) {
     const lines = [];
     for (let n = 0; n < frames - 1; n++) {
-      const a = panPose(fromYaw, toYaw, pitch, pitch, index0 + n, panFrames, extra);
-      const b = panPose(fromYaw, toYaw, pitch, pitch, index0 + n + 1, panFrames, extra);
+      const a = poseAt(n);
+      const b = poseAt(n + 1);
       const step = (b.unwrapped - a.unwrapped) / 360;
       lines.push(`${seekTimestamp(n, num, den)} scroll horizontal ${step.toFixed(8)};`);
     }
@@ -1473,7 +1655,7 @@ async function renderYawPan(src, out, {
     // at most one source pixel.
     shift = `sendcmd=f='${filterPath(cmdFile)}',scroll=horizontal=0:hpos=${aim.hpos.toFixed(8)},${blur}`;
   }
-  const chain = withOverlay(`setpts=PTS-STARTPTS,${shift}${v360Filter(aim.yaw, pose0.pitch, hfov, vfov, width, height, { roll, projection, fov, bulge })},setpts=PTS-STARTPTS`, overlay);
+  const chain = withOverlay(`${retime}setpts=PTS-STARTPTS,${shift}${v360Filter(aim.yaw, pose0.pitch, hfov, vfov, width, height, { roll, projection, fov, bulge })},setpts=PTS-STARTPTS`, overlay);
   const args = [
     '-hide_banner', '-loglevel', 'error', '-y',
     '-threads', String(threads),
@@ -1594,13 +1776,13 @@ async function renderPitchPan(src, out, {
   start, frames, index0, panFrames, fromYaw, toYaw, fromPitch, toPitch,
   fromRoll = 0, toRoll = 0, fromFov = FOV_DEFAULT, toFov = FOV_DEFAULT, projection = 'flat', bulge = null,
   width, height, preset, crf, threads = 2, watermark = false, overlay = null,
-  num, den, ff, tmp, chunkIndex, panCurve, panDirection, panMoves = null, srcW,
+  num, den, ff, tmp, chunkIndex, panCurve, panDirection, panMoves = null, srcW, retime = '', at = (n) => n,
 }) {
   const extra = { fromRoll, toRoll, fromFov, toFov, curve: panCurve, direction: panDirection, moves: panMoves, projection };
   const pitchMoves = pitchMovesOf({ fromPitch, toPitch, panMoves });
   const rollMoves = rollMovesOf({ fromRoll, toRoll, panMoves });
   const fovMoves = fovMovesOf({ fromFov, toFov, panMoves });
-  const poseAt = (n) => panPose(fromYaw, toYaw, fromPitch, toPitch, index0 + n, panFrames, extra);
+  const poseAt = (n) => panPose(fromYaw, toYaw, fromPitch, toPitch, index0 + at(n), panFrames, extra);
   const viewAt = (pose) => panView(width, height, fromFov, toFov, pose, projection, bulge);
   const pose0 = poseAt(0);
   const view0 = viewAt(pose0);
@@ -1609,7 +1791,7 @@ async function renderPitchPan(src, out, {
   const blur = blurFilters(panBlurPixels(poseAt, frames, { fps: num / (den || 1), fromFov, toFov, width, height, srcWidth: srcW }), path.join(tmp, `blur-${chunkIndex}.cmd`), { num, den });
   const aim = blur ? blurScroll(pose0.yaw) : { hpos: 0, yaw: pose0.yaw };
   const shift = frames > 1 || blur ? `sendcmd=f='${filterPath(cmdFile)}',scroll=horizontal=0:hpos=${aim.hpos.toFixed(8)},${blur}` : `sendcmd=f='${filterPath(cmdFile)}',`;
-  const chain = withOverlay(`setpts=PTS-STARTPTS,${shift}${v360Filter(aim.yaw, pose0.pitch, view0.hfov, view0.vfov, width, height, { resetRot: true, interp: 'linear', roll: pose0.roll, projection, fov: fromFov, bulge })},setpts=PTS-STARTPTS`, overlay);
+  const chain = withOverlay(`${retime}setpts=PTS-STARTPTS,${shift}${v360Filter(aim.yaw, pose0.pitch, view0.hfov, view0.vfov, width, height, { resetRot: true, interp: 'linear', roll: pose0.roll, projection, fov: fromFov, bulge })},setpts=PTS-STARTPTS`, overlay);
   const args = [
     '-hide_banner', '-loglevel', 'error', '-y',
     '-threads', String(threads),
@@ -1705,7 +1887,7 @@ export function stabilizedCommands(angles, { num, den, rotStep = 1, target = 'v3
 
 async function renderStabilized(src, out, {
   start, frames, angles, hfov, vfov, views = null, projection = 'flat', fov = FOV_DEFAULT, bulge = null, width, height, preset, crf, threads = 2, watermark = false, overlay = null, fade = null,
-  num, den, ff, tmp, chunkIndex, rotStep = 1, blurPx = null,
+  num, den, ff, tmp, chunkIndex, rotStep = 1, blurPx = null, retime = '',
 }) {
   const cmdFile = path.join(tmp, `stab-${chunkIndex}.cmd`);
   // A fast pan's blur (blurPx: panBlurPixels): the 360 picture turned so the middle of the pan's aim sits in its middle.
@@ -1721,7 +1903,7 @@ async function renderStabilized(src, out, {
   if (views) ({ hfov, vfov } = views[0]);
   const stage = projectionStage(projection, width, height, fov, bulge);
   const v360 = `v360@s=input=e:output=${stage.output}:yaw=${a0.yaw.toFixed(4)}:pitch=${a0.pitch.toFixed(4)}:roll=${a0.roll.toFixed(4)}:h_fov=${hfov}:v_fov=${vfov}:w=${stage.w}:h=${stage.h}:reset_rot=1${stage.post}`;
-  const chain = `setpts=PTS-STARTPTS,sendcmd=f='${filterPath(cmdFile)}',${shift}${v360},setpts=PTS-STARTPTS`;
+  const chain = `${retime}setpts=PTS-STARTPTS,sendcmd=f='${filterPath(cmdFile)}',${shift}${v360},setpts=PTS-STARTPTS`;
   const args = holdInputs(src, chain, { start, width, height, threads, watermark, overlay, fade, num, den });
   args.push(...x264Args({ threads, preset, crf, num, den, frames }), out);
   await ff(args, 'pitch');
@@ -1896,10 +2078,13 @@ export async function renderFromEdl(src, out, edl, {
     sourcePixels: Number(videoStream.width) * Number(videoStream.height),
   });
   const frameRanges = keptFrameRanges(ranges, num / (den || 1), totalFrames);
-  const keptFrames = frameRanges.reduce((sum, r) => sum + r.toFrame - r.fromFrame, 0);
-  const keptDuration = ranges ? keptFrames * (den || 1) / num : duration;
-  const chunkSec = chunkSeconds > 0 ? chunkSeconds : chunkMinSeconds(keptDuration, plan.cpus);
+  const sourceFrames = frameRanges.reduce((sum, r) => sum + r.toFrame - r.fromFrame, 0);
+  const chunkSec = chunkSeconds > 0 ? chunkSeconds : chunkMinSeconds(ranges ? sourceFrames * (den || 1) / num : duration, plan.cpus);
   const allChunks = planChunks(segments, { totalFrames, fps: num / (den || 1), chunkSeconds: chunkSec, ranges: frameRanges });
+  // A speed ramp changes the output's length: it is what the chunks make.
+  const ramped = allChunks.some((chunk) => chunk.ramp);
+  const keptFrames = allChunks.reduce((sum, chunk) => sum + chunk.frames, 0);
+  const keptDuration = ranges || ramped ? keptFrames * (den || 1) / num : duration;
   if (expectedChunks != null && allChunks.length !== Number(expectedChunks)) {
     throw new Error(`chunk count ${allChunks.length} does not match expected ${expectedChunks}`);
   }
@@ -1954,9 +2139,11 @@ export async function renderFromEdl(src, out, edl, {
     audioFile = path.join(tmp, 'audio.m4a');
     const audioStarted = Date.now();
     audioLive = true;
-    const audioCuts = frameRanges.length > 1
-      ? frameRanges.map((r) => ({ start: (r.fromFrame * (den || 1)) / num, end: (r.toFrame * (den || 1)) / num }))
-      : null;
+    const audioCuts = ramped
+      ? soundCuts(allChunks, num / (den || 1))
+      : frameRanges.length > 1
+        ? frameRanges.map((r) => ({ start: (r.fromFrame * (den || 1)) / num, end: (r.toFrame * (den || 1)) / num }))
+        : null;
     const audioArgs = audioExtractArgs({
       src,
       out: audioFile,
@@ -1980,6 +2167,9 @@ export async function renderFromEdl(src, out, edl, {
     const file = path.join(tmp, `seg-${String(i).padStart(3, '0')}.mp4`);
     const started = Date.now();
     const seek = seekTimestamp(seg.seekFrame, num, den, seekOrigin);
+    // A ramped chunk's output frame n is at source frame index0 + at(n) for the camera's moves and shows seekFrame + pick(n).
+    const at = seg.ramp ? (n) => seg.ramp.at[Math.min(n, seg.frames - 1)] : (n) => n;
+    const pick = seg.ramp ? (n) => seg.ramp.picks[n] : (n) => n;
     const shared = {
       start: seek,
       seekFrame: seg.seekFrame,
@@ -1996,6 +2186,8 @@ export async function renderFromEdl(src, out, edl, {
       panCurve: seg.panCurve,
       panDirection: seg.panDirection,
       panMoves: seg.panMoves,
+      retime: retimeFilter(seg.ramp, num, den),
+      at,
       width,
       height,
       preset,
@@ -2054,13 +2246,13 @@ export async function renderFromEdl(src, out, edl, {
         to: { projection: seg.toProjection, fov: seg.toFov ?? FOV_DEFAULT, bulge: seg.toBulge ?? null },
       });
     } else if (stabilization && !seg.flat) {
-      const pose = (n) => panPose(seg.fromYaw, seg.toYaw, seg.fromPitch ?? 0, seg.toPitch ?? seg.fromPitch ?? 0, seg.index0 + n, seg.panFrames, panExtra(seg));
+      const pose = (n) => panPose(seg.fromYaw, seg.toYaw, seg.fromPitch ?? 0, seg.toPitch ?? seg.fromPitch ?? 0, seg.index0 + at(n), seg.panFrames, panExtra(seg));
       const aimAt = seg.type === 'hold'
         ? () => ({ yaw: seg.yaw, pitch: seg.pitch, roll: seg.roll })
         : pose;
       const zoomMoves = seg.type === 'pan' && fovMovesOf(seg);
       const corr = stabilization.corrections;
-      const slice = Array.from({ length: seg.frames }, (_, n) => corr[Math.min(corr.length - 1, seg.seekFrame + n)]);
+      const slice = Array.from({ length: seg.frames }, (_, n) => corr[Math.min(corr.length - 1, seg.seekFrame + pick(n))]);
       await renderStabilized(src, file, {
         ...shared,
         angles: viewAngles(slice, aimAt),
@@ -2089,7 +2281,7 @@ export async function renderFromEdl(src, out, edl, {
         tmp,
         chunkIndex: i,
       });
-    } else if (seg.yawOnly && preview) {
+    } else if (seg.yawOnly && preview && !seg.ramp) {
       await renderPanPreview(src, file, {
         ...shared,
         fromYaw: seg.fromYaw,
