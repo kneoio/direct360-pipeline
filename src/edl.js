@@ -32,8 +32,9 @@
  * A switch right after a skip joins two moments of the footage, so nothing can turn from one to the other: a pan or a
  * planet there is a cut, an `effect` joins the two shots.
  *
- * A bar whose start or end is no transition may move on its own there: `openMove` starts anywhere and settles on its
- * camera, `closeMove` starts on its camera and ends anywhere ({ dur, moves }, see ownMoveOf).
+ * A bar's shot (from its cut, or the end of the transition into it, to where the transition out of it starts) may move
+ * its camera with `shotMoves` (curves as `panMoves`, over the whole shot, see shotOf); its ends are free but where a
+ * transition joins it, which goes on from its camera.
  *
  * An entry may carry its own camera settings, `view`: any of `yaw`, `pitch`, `roll`, `fov`, `projection`, `bulge`. They
  * replace the footage's layout for that camera from that entry on, until the next entry; what `view` leaves out is
@@ -230,24 +231,21 @@ export const MOVE_REACH = { yaw: 60, pitch: 60, roll: 45, zoom: 1 };
 export const MOVE_CHANNELS = Object.keys(MOVE_REACH);
 const MOVE_REST = 50;
 
-/** `raw` as a pan's moves, or null when it has none. A curve that does not start and end on 50, or never leaves it, is dropped; `free` ('start' or 'end') is an end that may be anywhere. */
+/** `raw` as a pan's moves, or null when it has none. A curve that does not start and end on 50, or never leaves it, is dropped; `free` ('start', 'end' or 'both') is an end that may be anywhere. */
 export function sanitizePanMoves(raw, free = null) {
   const moves = {};
   for (const channel of MOVE_CHANNELS) {
     const curve = curvePoints(raw?.[channel]);
-    if (!curve || (free !== 'start' && curve[0].level !== MOVE_REST) || (free !== 'end' && curve.at(-1).level !== MOVE_REST)) continue;
+    const freeStart = free === 'start' || free === 'both';
+    const freeEnd = free === 'end' || free === 'both';
+    if (!curve || (!freeStart && curve[0].level !== MOVE_REST) || (!freeEnd && curve.at(-1).level !== MOVE_REST)) continue;
     if (curve.some((p) => p.level !== MOVE_REST || p.slope)) moves[channel] = curve;
   }
   return Object.keys(moves).length ? moves : null;
 }
 
-/** `raw` as a bar's opening move (`side` 'open': it starts anywhere) or closing one ('close': it ends anywhere): { dur, moves? }, or null. */
-export function sanitizeOwnMove(raw, side) {
-  const dur = Number(raw?.dur);
-  if (!Number.isFinite(dur) || !(dur > 0)) return null;
-  const moves = sanitizePanMoves(raw.moves, side === 'open' ? 'start' : 'end');
-  return { dur, ...(moves ? { moves } : {}) };
-}
+/** `raw` as a shot's moves (both ends may be anywhere), or null when it has none. */
+export const sanitizeShotMoves = (raw) => sanitizePanMoves(raw, 'both');
 
 /**
  * The classic effects that join two cameras: the new one's picture fades in over the old one's, through black, or wipes
@@ -762,10 +760,8 @@ export function sanitizeEdl(edl, cameraCount) {
     if (!Number.isInteger(camera) || camera < 1) continue;
     if (cameraCount != null && camera > cameraCount) continue;
     const entry = { t, camera };
-    for (const side of ['open', 'close']) {
-      const own = sanitizeOwnMove(raw?.[`${side}Move`], side);
-      if (own) entry[`${side}Move`] = own;
-    }
+    const shotMoves = sanitizeShotMoves(raw?.shotMoves);
+    if (shotMoves) entry.shotMoves = shotMoves;
     const pan = Number(raw?.panSpeed);
     const effect = sanitizeEffect(raw?.effect);
     if (effect) entry.effect = effect;
@@ -844,18 +840,15 @@ export function keptPieces(start, end, ranges) {
 }
 
 /**
- * An entry's own move on the kept `piece` of its bar, from `floor` on: { start, end, moves }, or null when there is none (or no room). `pic` is its camera: a fixed zoom does not move.
+ * A bar's shot from `start` to `end` with what its `shotMoves` move (`pic` is its camera: a fixed zoom does not move):
+ * { start, end, moves }, or null when nothing moves or it has no time. The web editor's shotOf.
  */
-export function ownMoveOf(raw, side, piece, floor, pic) {
-  const own = sanitizeOwnMove(raw, side);
-  if (!own?.moves || !piece) return null;
-  const from = Math.max(piece.start, floor);
-  const dur = Math.min(own.dur, piece.end - from);
-  const { zoom, ...turns } = own.moves;
+export function shotOf(raw, start, end, pic) {
+  const shot = sanitizeShotMoves(raw);
+  if (!shot || !(end - start > 1e-3)) return null;
+  const { zoom, ...turns } = shot;
   const moves = { ...turns, ...(zoom && !fixedZoom(pic) ? { zoom } : {}) };
-  if (!(dur > 1e-3) || !Object.keys(moves).length) return null;
-  const start = side === 'open' ? from : piece.end - dur;
-  return { start, end: start + dur, moves };
+  return Object.keys(moves).length ? { start, end, moves } : null;
 }
 
 /**
@@ -884,8 +877,7 @@ export function effectAt(entry, floor, next, ranges) {
  * it; right after a skip two holds, up to the skip ('out': the old camera plays, the other shot is its first frame) and
  * from its end ('in': the new camera plays, the other shot is the old one's last frame), so the output keeps its length
  * and its sound, and nothing skipped is shown. `x0` and `x1` say which part of the effect a hold is.
- * A bar's own moves (ownMoveOf) are pans from its camera to itself, `own` 'open' or 'close': at its start unless a
- * transition led into it, at its end unless one leads out.
+ * A bar's shot that moves (shotOf) is a pan from its camera to itself, `own` 'shot', over the whole shot.
  */
 export function planSegments(edl, cameras, pitches, duration, flat = false, rolls = null, fovs = null, { withCameras = false, projections = null, bulges = null, ranges = null } = {}) {
   if (flat) {
@@ -933,30 +925,16 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
   });
   const view = ({ yaw, pitch, roll, fov, projection, bulge }) => ({ yaw, pitch, roll, fov, projection, bulge: hasBulge(bulge) ? bulge : null });
   let cur = poseOf(edl[0]);
-  // A transition led into the bar: it has no opening move.
-  let entered = false;
   for (let i = 1; i <= edl.length; i++) {
     const entry = edl[i]; // undefined on the final pass — that's the trailing hold to `duration`
     const nextT = entry ? entry.t : duration;
     const to = entry ? poseOf(entry) : null;
-    const pieces = keptPieces(i === 1 ? 0 : edl[i - 1].t, nextT, ranges);
-    const open = entered ? null : ownMoveOf(edl[i - 1].openMove, 'open', pieces[0], cursor, cur);
-    const floor = open ? open.end : cursor;
-    // The bar's camera from the cursor to `end`, with its own moves; a transition leads out of it unless `close`.
-    const bar = (end, close) => {
-      let at = cursor;
-      if (open) {
-        hold(at, open.start, cur);
-        move(open, 'open', cur);
-        at = open.end;
-      }
-      const last = close ? ownMoveOf(edl[i - 1].closeMove, 'close', pieces.at(-1), at, cur) : null;
-      if (last) {
-        hold(at, last.start, cur);
-        move(last, 'close', cur);
-        at = last.end;
-      }
-      hold(at, end, cur);
+    const floor = cursor;
+    // The bar's shot from the cursor to `end`: its camera, moved by its curves.
+    const bar = (end) => {
+      const shot = shotOf(edl[i - 1].shotMoves, cursor, end, cur);
+      if (shot) move(shot, 'shot', cur);
+      else hold(cursor, end, cur);
       cursor = end;
     };
     // v360's output cannot change while it runs, and pannini has no runtime zoom: those moves are cuts, unless the
@@ -967,7 +945,7 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
       const { kind, spec, join, resume, before, after } = effect;
       const named = spec ? { kind, spec } : { kind };
       const part = before / (before + after);
-      bar(join - before, false);
+      bar(join - before);
       if (effect.skipped) {
         hold(join - before, join, cur, { side: 'out', ...named, x0: 0, x1: part, at: resume, view: view(to) });
         hold(join, resume, cur);
@@ -977,7 +955,6 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
       }
       cursor = resume + after;
       cur = to;
-      entered = true;
       continue;
     }
     const motion = entry ? panKindOf(cur, to, entry.panKind) : null;
@@ -1004,7 +981,7 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     const { zoom: zoomMove, ...turnMoves } = (pan > 0 && sanitizePanMoves(entry.panMoves)) || {};
     const ownMoves = { ...turnMoves, ...(zoomMove && !kind && !fixedZoom(cur) ? { zoom: zoomMove } : {}) };
     const panMoves = Object.keys(ownMoves).length ? ownMoves : null;
-    bar(holdEnd, !(pan > 0));
+    bar(holdEnd);
     if (entry && pan > 0) {
       segments.push({
         type: 'pan', start: cursor, dur: pan, fromYaw: cur.yaw, toYaw: to.yaw, fromPitch: cur.pitch, toPitch: to.pitch,
@@ -1020,7 +997,6 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
       });
       cursor += pan;
     }
-    entered = pan > 0;
     if (entry) cur = to;
   }
   return segments;

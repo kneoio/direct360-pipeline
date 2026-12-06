@@ -17,7 +17,7 @@ function random(seed) {
   };
 }
 
-test('random cuts with pans, effects, opening and closing moves and skips: the web editor shows what the render draws', { skip: !fs.existsSync(WEB) }, async () => {
+test('random cuts with pans, effects, moving shots and skips: the web editor shows what the render draws', { skip: !fs.existsSync(WEB) }, async () => {
   const web = await import(WEB);
   const projections = ['flat', 'flat', 'planet', 'fisheye', 'pannini'];
   const cfg = { yaws: [0, 60, -120, 30, 170], pitches: [0, 20, -90, 5, 0], rolls: [0, 15, 0, 0, 0], fovs: [100, 70, 260, 160, 140], projections, bulges: null, fov: { hfov: 100, vfov: 56 } };
@@ -25,9 +25,9 @@ test('random cuts with pans, effects, opening and closing moves and skips: the w
     const rnd = random(seed);
     const some = (p) => rnd() < p;
     const curve = (free) => {
-      const points = [{ at: 0, level: free === 'start' ? Math.round(rnd() * 100) : 50, slope: 0 }];
+      const points = [{ at: 0, level: free ? Math.round(rnd() * 100) : 50, slope: 0 }];
       if (some(0.6)) points.push({ at: 0.3 + rnd() * 0.4, level: Math.round(rnd() * 100), ...(some(0.5) ? { slope: rnd() * 100 - 50 } : {}) });
-      points.push({ at: 1, level: free === 'end' ? Math.round(rnd() * 100) : 50 });
+      points.push({ at: 1, level: free ? Math.round(rnd() * 100) : 50 });
       return points;
     };
     const moves = (free) => Object.fromEntries(['yaw', 'pitch', 'roll', 'zoom'].filter(() => some(0.4)).map((c) => [c, curve(free)]));
@@ -35,8 +35,7 @@ test('random cuts with pans, effects, opening and closing moves and skips: the w
     let t = 0;
     while (t < 18) {
       const entry = { t, camera: 1 + Math.floor(rnd() * 5) };
-      if (some(0.3)) entry.openMove = { dur: 0.5 + rnd() * 3, moves: moves('start') };
-      if (some(0.3)) entry.closeMove = { dur: 0.5 + rnd() * 3, moves: moves('end') };
+      if (some(0.4)) entry.shotMoves = moves('both');
       if (edl.length && some(0.35)) Object.assign(entry, { panSpeed: 5 + rnd() * 50, ...(some(0.5) ? { panMoves: moves() } : {}), ...(some(0.3) ? { panKind: 'planet' } : {}) });
       else if (edl.length && some(0.4)) entry.effect = { kind: web.EFFECTS[Math.floor(rnd() * 3)], before: rnd() * 3, after: rnd() * 3 };
       edl.push(entry);
