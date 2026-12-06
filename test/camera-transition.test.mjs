@@ -80,6 +80,10 @@ test('between flat and planet a plain pan is a cut, planet a pan segment carryin
   assert.equal(bend.blend, 'bend');
   assert.equal(bend.toProjection, 'planet');
   assert.equal(bend.panMoves, undefined, 'a bend has its own path: no moves');
+  // A bend takes pan, tilt and roll moves; its zoom stays each camera's own.
+  const flatMoves = (level) => [{ at: 0, level: 50 }, { at: 0.5, level }, { at: 1, level: 50 }];
+  const moved = fish({ panSpeed: 30, panMoves: { yaw: flatMoves(80), pitch: flatMoves(30), zoom: flatMoves(90) } }).find((x) => x.type === 'pan');
+  assert.deepEqual(Object.keys(moved.panMoves).sort(), ['pitch', 'yaw']);
   // Right after a skip it is a cut.
   const skipped = planSegments([{ t: 0, camera: 1 }, { t: 3, camera: 2, panSpeed: 30 }], [0, 30], [0, -90], 6, false, null, [160, 260], { projections: ['fisheye', 'planet'], ranges: [{ start: 0, end: 2 }, { start: 3, end: 6 }] });
   assert.ok(!skipped.some((x) => x.type === 'pan'));

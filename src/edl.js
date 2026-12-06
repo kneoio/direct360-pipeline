@@ -999,9 +999,10 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
     const room = Math.max(0, nextT - floor);
     const pan = Math.min(desiredPan, room);
     const holdEnd = pan > 0 ? nextT - pan : nextT;
-    // Moves are a plain pan's: a transition's path is its own. A picture whose zoom is fixed has no zoom to move.
-    const { zoom: zoomMove, ...turnMoves } = (pan > 0 && !kind && sanitizePanMoves(entry.panMoves)) || {};
-    const ownMoves = { ...turnMoves, ...(zoomMove && !fixedZoom(cur) ? { zoom: zoomMove } : {}) };
+    // Pan, tilt and roll moves go on any pan, a transition's too; zoom only on a plain pan (a transition keeps each
+    // camera's own zoom), and a picture whose zoom is fixed has no zoom to move.
+    const { zoom: zoomMove, ...turnMoves } = (pan > 0 && sanitizePanMoves(entry.panMoves)) || {};
+    const ownMoves = { ...turnMoves, ...(zoomMove && !kind && !fixedZoom(cur) ? { zoom: zoomMove } : {}) };
     const panMoves = Object.keys(ownMoves).length ? ownMoves : null;
     bar(holdEnd, !(pan > 0));
     if (entry && pan > 0) {
