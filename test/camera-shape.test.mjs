@@ -153,15 +153,17 @@ test('resolveView fills a straight shape for each camera; a list for other camer
 });
 
 // ---------------------------------------------------------------- plans and v360 sizes
-test('a pan between two shapes is a cut at the edit time; the same shape pans', () => {
+test('a pan between two shapes bends one into the other; the same shape pans', () => {
   const edl = [{ t: 0, camera: 1 }, { t: 3, camera: 2, panSpeed: 30 }];
   const kinds = (bulges) => planSegments(edl, [0, 30], [0, 0], 6, false, null, null, { bulges }).map((s) => s.type);
   assert.deepEqual(kinds([{ top: 0.5 }, { top: 0.5 }]), ['hold', 'pan', 'hold']);
-  assert.deepEqual(kinds([{ top: 0.5 }, null]), ['hold', 'hold']);
+  assert.deepEqual(kinds([{ top: 0.5 }, null]), ['hold', 'pan', 'hold']);
   assert.deepEqual(kinds(null), ['hold', 'pan', 'hold']);
   const plan = planSegments(edl, [0, 30], [0, 0], 6, false, null, null, { bulges: [{ top: 0.5 }, null] });
   assert.deepEqual(plan[0].bulge, { top: 0.5, right: 0, bottom: 0, left: 0 });
-  assert.ok(!('bulge' in plan[1]), 'a straight camera carries no shape');
+  assert.equal(plan[1].blend, 'bend');
+  assert.deepEqual(plan[1].toBulge, undefined, 'a straight camera carries no shape');
+  assert.ok(!('bulge' in plan[2]), 'a straight camera carries no shape');
 });
 
 test('a bowed view is drawn twice the size and wider by the reach, with the fov widened in each projection\'s own image plane', () => {

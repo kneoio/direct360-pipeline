@@ -21,10 +21,10 @@
  * or right; the short way when absent) and what it adds to its path on the way
  * (`panMoves`, see MOVE_REACH).
  *
- * Between two cameras of a different picture (projection, pannini zoom or shape) a plain pan is a cut, see below. An
- * entry with panSpeed may then ask for a transition instead: `planet` (`panKind`, flat to little planet or back) moves in
- * the planet projection, tilting and widening, with only a short fade at the flat end. `transitionKinds` says which a
- * switch allows.
+ * Between two cameras of a different picture (projection, pannini zoom or shape) a pan bends one picture into the other
+ * as it turns (`bend`). Between a flat camera and a little planet it is a cut unless the entry asks for `planet`
+ * (`panKind`): it moves in the planet projection, tilting and widening, with only a short fade at the flat end.
+ * `transitionKinds` says which a switch allows.
  *
  * Instead of a pan an entry may have an `effect` ({ kind, before, after }, see EFFECTS): over any two cameras, alike or
  * not, neither turns, and the picture goes from one to the other from `before` seconds before the cut to `after` after it.
@@ -324,13 +324,25 @@ export function fixedZoom(pic) {
 }
 
 /**
- * How a switch from pose `a` to pose `b` (each {projection, fov, bulge}) can move: ['pan'] between the same picture,
- * ['planet'] between a flat camera and a little planet, else not at all (an effect joins any two).
+ * How a switch from pose `a` to pose `b` (each {projection, fov, bulge}) can move: ['planet'] between a flat camera and a
+ * little planet, else ['pan'] (between two different pictures a pan that bends one into the other, see panKindOf).
  */
 export function transitionKinds(a, b) {
   if (samePicture(a, b)) return ['pan'];
   const pair = [projectionOf(a.projection), projectionOf(b.projection)].sort().join('-');
-  return pair === 'flat-planet' ? ['planet'] : [];
+  return pair === 'flat-planet' ? ['planet'] : ['pan'];
+}
+
+/**
+ * The transition a pan from pose `a` to pose `b` makes: null for a plain pan (the same picture), the `asked` panKind
+ * where the switch allows it, 'bend' (one picture bent into the other as it turns) where a pan is allowed, else 'cut'.
+ */
+export function panKindOf(a, b, asked) {
+  if (samePicture(a, b)) return null;
+  const kinds = transitionKinds(a, b);
+  const kind = sanitizePanKind(asked);
+  if (kind && kinds.includes(kind)) return kind;
+  return kinds.includes('pan') ? 'bend' : 'cut';
 }
 
 /** The fewest degrees a transition between two pictures counts as, so it lasts even between cameras aimed the same way. */
@@ -968,9 +980,10 @@ export function planSegments(edl, cameras, pitches, duration, flat = false, roll
       entered = true;
       continue;
     }
-    const same = !entry || samePicture(cur, to);
-    const kind = same ? null : sanitizePanKind(entry.panKind);
-    const allowed = !skip && (same || (kind && transitionKinds(cur, to).includes(kind)));
+    const motion = entry ? panKindOf(cur, to, entry.panKind) : null;
+    const same = !motion;
+    const kind = motion === 'cut' ? null : motion;
+    const allowed = !skip && motion !== 'cut';
     const speed = allowed && !sanitizeEffect(entry?.effect) ? (entry?.panSpeed || 0) : 0;
     const panCurve = speed > 0 ? sanitizePanCurve(entry.panCurve) : null;
     const panDirection = speed > 0 ? sanitizePanDirection(entry.panDirection) : null;

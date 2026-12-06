@@ -77,23 +77,24 @@ test('projected field of view: flat as today, fisheye by angle, planet by tan(fo
 });
 
 // ---------------------------------------------------------------- plans
-test('a pan between cameras of different projections is a cut at the edit time; the same projection pans', () => {
+test('a pan between cameras of different projections bends one into the other; flat to planet without planet is a cut at the edit time', () => {
   const edl = [{ t: 0, camera: 1 }, { t: 3, camera: 2, panSpeed: 30 }];
   const yaws = [0, 30];
   const pitches = [0, 0];
   const kinds = (projections, fovs = null) => planSegments(edl, yaws, pitches, 6, false, null, fovs, { projections }).map((s) => s.type);
   assert.deepEqual(kinds(['fisheye', 'fisheye']), ['hold', 'pan', 'hold']);
-  assert.deepEqual(kinds(['flat', 'fisheye']), ['hold', 'hold']);
+  assert.deepEqual(kinds(['flat', 'fisheye']), ['hold', 'pan', 'hold']);
+  assert.equal(planSegments(edl, yaws, pitches, 6, false, null, null, { projections: ['flat', 'fisheye'] })[1].blend, 'bend');
   assert.deepEqual(kinds(['planet', 'flat']), ['hold', 'hold']);
-  const cut = planSegments(edl, yaws, pitches, 6, false, null, null, { projections: ['flat', 'fisheye'] });
-  assert.deepEqual(cut.map((s) => [s.start, s.dur, s.projection]), [[0, 3, 'flat'], [3, 3, 'fisheye']]);
-  // Pannini has no runtime zoom: two pannini cameras at different fov cut, at the same fov they pan.
-  assert.deepEqual(kinds(['pannini', 'pannini'], [140, 160]), ['hold', 'hold']);
+  const cut = planSegments(edl, yaws, pitches, 6, false, null, null, { projections: ['flat', 'planet'] });
+  assert.deepEqual(cut.map((s) => [s.start, s.dur, s.projection]), [[0, 3, 'flat'], [3, 3, 'planet']]);
+  // Pannini has no runtime zoom: two pannini cameras at different fov bend one into the other, at the same fov they pan.
+  assert.deepEqual(kinds(['pannini', 'pannini'], [140, 160]), ['hold', 'pan', 'hold']);
   assert.deepEqual(kinds(['pannini', 'pannini'], [140, 140]), ['hold', 'pan', 'hold']);
   // No projections: exactly the plan it always was.
   assert.deepEqual(planSegments(edl, yaws, pitches, 6, false, null, null).map((s) => s.type), ['hold', 'pan', 'hold']);
   const chunks = planChunks(cut, { totalFrames: 180, fps: 30, chunkSeconds: 1 });
-  assert.deepEqual([...new Set(chunks.map((c) => c.projection))], ['flat', 'fisheye']);
+  assert.deepEqual([...new Set(chunks.map((c) => c.projection))], ['flat', 'planet']);
 });
 
 test('resolveView fills projections and the default fov of each projection', () => {
@@ -239,7 +240,7 @@ test('pannini zoom works by cropping: a narrower fov is a closer view of the mid
   });
 });
 
-test('pans: same projection pans smoothly (fov moves too), different projections cut at the edit time', { timeout: 240000 }, async () => {
+test('pans: same projection pans smoothly (fov moves too), flat to planet without planet cuts at the edit time', { timeout: 240000 }, async () => {
   await withTemp('d360-proj-pan-', async (tmp) => {
     const src = makeSource(tmp, 3);
     const base = { format: 'youtube', yaws: [0, 24], pitches: [0, 6], width: 160, height: 90, log: () => {} };
@@ -260,18 +261,18 @@ test('pans: same projection pans smoothly (fov moves too), different projections
       frameOf(hold, want, 5);
       assert.ok(psnrOf(got, want) >= 28, `${projection} pan ends on camera 2: ${psnrOf(got, want)}`);
     }
-    // A cut between projections: no pan chunks, and the second camera is its own hold from the edit time.
+    // A cut between projections (flat to planet with no planet asked): no pan chunks, and the second camera is its own hold from the edit time.
     const out = path.join(tmp, 'cut.mp4');
     const trace = [];
     await renderFromEdl(src, out, [{ t: 0, camera: 1 }, { t: 1.5, camera: 2, panSpeed: 20 }], {
-      ...base, projections: ['flat', 'fisheye'], fovs: [100, 160], trace,
+      ...base, projections: ['flat', 'planet'], fovs: [100, 260], trace,
     });
     assert.equal(frameCount(out), 90);
     assert.ok(!trace.some((args) => args.some((a) => String(a).includes('sendcmd='))), 'no pan between projections');
     const filters = trace.map((args) => args[args.indexOf('-vf') + 1]).filter((f) => typeof f === 'string' && f.includes('v360='));
-    assert.ok(filters.some((f) => f.includes('output=flat')) && filters.some((f) => f.includes('output=fisheye')));
+    assert.ok(filters.some((f) => f.includes('output=flat')) && filters.some((f) => f.includes('output=sg')));
     const cutHold = path.join(tmp, 'cut-hold.mp4');
-    await renderFromEdl(src, cutHold, [{ t: 0, camera: 2 }], { ...base, projections: ['flat', 'fisheye'], fovs: [100, 160] });
+    await renderFromEdl(src, cutHold, [{ t: 0, camera: 2 }], { ...base, projections: ['flat', 'planet'], fovs: [100, 260] });
     const got = path.join(tmp, 'cut-last.png');
     const want = path.join(tmp, 'cut-want.png');
     frameOf(out, got, 80);

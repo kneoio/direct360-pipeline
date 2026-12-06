@@ -14,16 +14,16 @@ import { TRANSITION_REACH, bendFrame, slerpDirection, transitionDirection, trans
 import { CAMERAS, FRAMES, PS, SAME_AIM, transitionCases } from './fixtures/transition-cases.mjs';
 
 // ---------------------------------------------------------------- planning
-test('transitions: a pan between the same picture, planet between flat and planet, nothing between others', () => {
+test('transitions: a pan between the same picture, planet between flat and planet, a bending pan between others', () => {
   assert.deepEqual(PAN_KINDS, ['planet']);
   const flat = { projection: 'flat', fov: 100 };
   assert.deepEqual(transitionKinds(flat, { projection: 'flat', fov: 80 }), ['pan']);
   assert.deepEqual(transitionKinds(flat, { projection: 'planet', fov: 260 }), ['planet']);
   assert.deepEqual(transitionKinds({ projection: 'planet', fov: 260 }, flat), ['planet']);
-  assert.deepEqual(transitionKinds(flat, { projection: 'fisheye', fov: 160 }), []);
-  assert.deepEqual(transitionKinds({ projection: 'pannini', fov: 140 }, { projection: 'pannini', fov: 160 }), []);
+  assert.deepEqual(transitionKinds(flat, { projection: 'fisheye', fov: 160 }), ['pan']);
+  assert.deepEqual(transitionKinds({ projection: 'pannini', fov: 140 }, { projection: 'pannini', fov: 160 }), ['pan']);
   assert.deepEqual(transitionKinds({ projection: 'pannini', fov: 140 }, { projection: 'pannini', fov: 140 }), ['pan']);
-  assert.deepEqual(transitionKinds(flat, { projection: 'flat', fov: 100, bulge: { top: 0.5 } }), []);
+  assert.deepEqual(transitionKinds(flat, { projection: 'flat', fov: 100, bulge: { top: 0.5 } }), ['pan']);
 });
 
 test('planet fades only at its flat end, softly at both ends', () => {
@@ -62,7 +62,7 @@ test('an edit list keeps a transition kind only with a pan speed', () => {
   ]);
 });
 
-test('between two pictures: a plain pan is a cut, a transition the pair allows is a pan segment carrying both pictures', () => {
+test('between flat and planet a plain pan is a cut, planet a pan segment carrying both pictures; between others a pan bends', () => {
   const plan = (entry) => planSegments([{ t: 0, camera: 1 }, { t: 3, camera: 2, panSpeed: 200, ...entry }], [0, 30], [0, -90], 6, false, null, [100, 260], { projections: ['flat', 'planet'] });
   assert.deepEqual(plan({}).map((s) => s.type), ['hold', 'hold']);
   const segs = plan({ panKind: 'planet' });
@@ -73,9 +73,16 @@ test('between two pictures: a plain pan is a cut, a transition the pair allows i
   assert.equal(segs[1].fromFov, 100);
   assert.equal(segs[1].toFov, 260);
   assert.equal(segs[2].projection, 'planet');
-  // Planet is only between flat and planet: fisheye to planet stays a cut with it, and an effect joins them.
+  // Planet is only between flat and planet: fisheye to planet bends instead, and an effect joins them too.
   const fish = (over) => planSegments([{ t: 0, camera: 1 }, { t: 3, camera: 2, ...over }], [0, 30], [0, -90], 6, false, null, [160, 260], { projections: ['fisheye', 'planet'] });
-  assert.deepEqual(fish({ panSpeed: 30, panKind: 'planet' }).map((x) => x.type), ['hold', 'hold']);
+  const bent = fish({ panSpeed: 30, panKind: 'planet' });
+  const bend = bent.find((x) => x.type === 'pan');
+  assert.equal(bend.blend, 'bend');
+  assert.equal(bend.toProjection, 'planet');
+  assert.equal(bend.panMoves, undefined, 'a bend has its own path: no moves');
+  // Right after a skip it is a cut.
+  const skipped = planSegments([{ t: 0, camera: 1 }, { t: 3, camera: 2, panSpeed: 30 }], [0, 30], [0, -90], 6, false, null, [160, 260], { projections: ['fisheye', 'planet'], ranges: [{ start: 0, end: 2 }, { start: 3, end: 6 }] });
+  assert.ok(!skipped.some((x) => x.type === 'pan'));
   assert.deepEqual(fish({ effect: { kind: 'blend', before: 1, after: 0.5 } }).map((x) => [x.start, x.start + x.dur, x.fade?.side ?? null]), [[0, 2, null], [2, 3.5, 'over'], [3.5, 6, null]]);
 });
 
@@ -228,7 +235,7 @@ function everyMove(check) {
 }
 
 test('every pair of camera kinds can move into each other, each way', () => {
-  assert.equal(MOVES.length, 4);
+  assert.equal(MOVES.length, 30);
 });
 
 test('a transition eases in and out: the picture is still where it leaves one camera and reaches the next', () => {
@@ -390,6 +397,8 @@ async function withTemp(name, run) {
 for (const [kind, projections, fovs, pitches] of [
   ['planet', ['flat', 'planet'], [100, 260], [0, -90]],
   ['planet', ['planet', 'flat'], [260, 100], [-90, 0]],
+  ['bend', ['flat', 'fisheye'], [100, 180], [0, 0]],
+  ['bend', ['fisheye', 'flat'], [180, 100], [0, 0]],
 ]) {
   test(`a ${kind} transition ${projections.join(' → ')} renders every frame, starts on the first camera and ends on the second`, { timeout: 300000 }, async () => {
     await withTemp('d360-transition-', async (tmp) => {
@@ -397,7 +406,7 @@ for (const [kind, projections, fovs, pitches] of [
       const base = { format: 'youtube', yaws: [0, 40], pitches, fovs, projections, width: 160, height: 90, log: () => {} };
       const out = path.join(tmp, 'move.mp4');
       const trace = [];
-      await renderFromEdl(src, out, [{ t: 0, camera: 1 }, { t: 2.5, camera: 2, panSpeed: 200, panKind: kind }], { ...base, trace });
+      await renderFromEdl(src, out, [{ t: 0, camera: 1 }, { t: 2.5, camera: 2, panSpeed: 200, ...(kind === 'bend' ? {} : { panKind: kind }) }], { ...base, trace });
       assert.equal(frameCount(out), 90);
       assert.ok(trace.some((args) => args.includes('rawvideo') && args.includes('pipe:1')), 'the transition is drawn from the decoded frames');
       const firstHold = path.join(tmp, 'a.mp4');
