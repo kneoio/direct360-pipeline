@@ -146,3 +146,12 @@ for (const [label, extra] of [['plain', {}], ['stabilized', STAB]]) {
     }
   });
 }
+
+test('a locked point keeps its lock, and a curve flat but for a lock is kept', () => {
+  const flat = [{ at: 0, level: 50 }, { at: 0.4, level: 50, lock: true }, { at: 1, level: 50 }];
+  const [entry] = sanitizeEdl([{ t: 0, camera: 1, shotMoves: { pitch: flat }, shotSpeed: flat }], 2);
+  assert.deepEqual(entry.shotMoves.pitch[1], { at: 0.4, level: 50, lock: true });
+  assert.deepEqual(entry.shotSpeed[1], { at: 0.4, level: 50, lock: true });
+  const [plain] = sanitizeEdl([{ t: 0, camera: 1, shotMoves: { pitch: [{ at: 0, level: 50 }, { at: 0.4, level: 60, lock: 'yes' }, { at: 1, level: 50 }] } }], 2);
+  assert.equal('lock' in plain.shotMoves.pitch[1], false);
+});

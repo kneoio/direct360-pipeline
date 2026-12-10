@@ -213,6 +213,8 @@ function curvePoints(raw) {
       at: Number(point?.at),
       level: Number(point?.level),
       ...(point?.slope != null && Number.isFinite(slope) ? { slope: Math.min(PAN_SLOPE_MAX, Math.max(-PAN_SLOPE_MAX, slope)) } : {}),
+      // Locked in the editor: the point keeps its value while the points beside it are moved.
+      ...(point?.lock === true ? { lock: true } : {}),
     };
   });
   if (!curve.every((point) => Number.isFinite(point.at) && Number.isFinite(point.level) && point.level >= 0 && point.level <= 100)) return null;
@@ -239,7 +241,7 @@ export function sanitizePanMoves(raw, free = null) {
     const freeStart = free === 'start' || free === 'both';
     const freeEnd = free === 'end' || free === 'both';
     if (!curve || (!freeStart && curve[0].level !== MOVE_REST) || (!freeEnd && curve.at(-1).level !== MOVE_REST)) continue;
-    if (curve.some((p) => p.level !== MOVE_REST || p.slope)) moves[channel] = curve;
+    if (curve.some((p) => p.level !== MOVE_REST || p.slope || p.lock)) moves[channel] = curve;
   }
   return Object.keys(moves).length ? moves : null;
 }
@@ -307,7 +309,7 @@ export const SPEED_DOUBLING = 25;
 /** `raw` as a speed ramp, or null when it has none (any curve that never leaves 50). */
 export function sanitizeShotSpeed(raw) {
   const curve = curvePoints(raw);
-  return curve && curve.some((p) => p.level !== SPEED_REST || p.slope) ? curve : null;
+  return curve && curve.some((p) => p.level !== SPEED_REST || p.slope || p.lock) ? curve : null;
 }
 
 /** How fast a speed ramp plays at `x` (0..1) of its shot: 1 is real time. */
