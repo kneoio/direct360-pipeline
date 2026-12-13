@@ -36,6 +36,7 @@ test('random cuts with pans, effects, moving shots and skips: the web editor sho
     while (t < 18) {
       const entry = { t, camera: 1 + Math.floor(rnd() * 5) };
       if (some(0.4)) entry.shotMoves = moves('both');
+      if (entry.shotMoves && some(0.3) && Object.keys(entry.shotMoves).length) entry.shotMoves.reach = 'wide';
       if (edl.length && some(0.35)) Object.assign(entry, { panSpeed: 5 + rnd() * 50, ...(some(0.5) ? { panMoves: moves() } : {}), ...(some(0.3) ? { panKind: 'planet' } : {}) });
       else if (edl.length && some(0.4)) entry.effect = { kind: web.EFFECTS[Math.floor(rnd() * 3)], before: rnd() * 3, after: rnd() * 3 };
       edl.push(entry);

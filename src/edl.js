@@ -205,8 +205,8 @@ export function sanitizePanCurve(raw) {
 }
 
 /** `raw` as a curve's points (see sanitizePanCurve, whatever its mean), or null. */
-function curvePoints(raw) {
-  if (!Array.isArray(raw) || raw.length < PAN_CURVE_POINTS[0] || raw.length > PAN_CURVE_POINTS[1]) return null;
+function curvePoints(raw, max = PAN_CURVE_POINTS[1]) {
+  if (!Array.isArray(raw) || raw.length < PAN_CURVE_POINTS[0] || raw.length > max) return null;
   const curve = raw.map((point) => {
     const slope = Number(point?.slope);
     return {
@@ -232,22 +232,33 @@ function curvePoints(raw) {
 export const MOVE_REACH = { yaw: 60, pitch: 60, roll: 45, zoom: 1 };
 export const MOVE_CHANNELS = Object.keys(MOVE_REACH);
 const MOVE_REST = 50;
+/**
+ * A tracked shot's moves (`reach: 'wide'`, a tracker's path): pan all the way round, tilt from any camera to either pole
+ * (held at ±90), zoom three doublings either way (held to the lens), with up to TRACK_POINTS_MAX points a curve.
+ */
+export const MOVE_REACH_WIDE = { yaw: 180, pitch: 180, roll: 45, zoom: 3 };
+export const TRACK_POINTS_MAX = 64;
+/** The reach of `moves`: the wide one for a tracked shot's. */
+export const reachOf = (moves) => (moves?.reach === 'wide' ? MOVE_REACH_WIDE : MOVE_REACH);
 
 /** `raw` as a pan's moves, or null when it has none. A curve that does not start and end on 50, or never leaves it, is dropped; `free` ('start', 'end' or 'both') is an end that may be anywhere. */
-export function sanitizePanMoves(raw, free = null) {
+export function sanitizePanMoves(raw, free = null, wide = false) {
   const moves = {};
   for (const channel of MOVE_CHANNELS) {
-    const curve = curvePoints(raw?.[channel]);
+    const curve = curvePoints(raw?.[channel], wide ? TRACK_POINTS_MAX : undefined);
     const freeStart = free === 'start' || free === 'both';
     const freeEnd = free === 'end' || free === 'both';
     if (!curve || (!freeStart && curve[0].level !== MOVE_REST) || (!freeEnd && curve.at(-1).level !== MOVE_REST)) continue;
     if (curve.some((p) => p.level !== MOVE_REST || p.slope || p.lock)) moves[channel] = curve;
   }
-  return Object.keys(moves).length ? moves : null;
+  if (!Object.keys(moves).length) return null;
+  return wide ? { ...moves, reach: 'wide' } : moves;
 }
 
-/** `raw` as a shot's moves (both ends may be anywhere), or null when it has none. */
-export const sanitizeShotMoves = (raw) => sanitizePanMoves(raw, 'both');
+/** `raw` as a shot's moves (both ends may be anywhere; a tracked shot's wide), or null when it has none. */
+export const sanitizeShotMoves = (raw) => sanitizePanMoves(raw, 'both', raw?.reach === 'wide');
+/** Whether `moves` move any channel (`reach` is not one). */
+const anyMove = (moves) => MOVE_CHANNELS.some((channel) => moves?.[channel]);
 
 /**
  * The classic effects that join two cameras: the new one's picture fades in over the old one's, through black, or wipes
@@ -295,7 +306,7 @@ function levelAt(curve, x) {
 export function moveAt(moves, channel, x) {
   const curve = moves?.[channel];
   if (!curve) return 0;
-  return ((levelAt(curve, x) - MOVE_REST) / MOVE_REST) * MOVE_REACH[channel];
+  return ((levelAt(curve, x) - MOVE_REST) / MOVE_REST) * reachOf(moves)[channel];
 }
 
 /**
@@ -902,7 +913,7 @@ export function shotOf(raw, start, end, pic) {
   if (!shot || !(end - start > 1e-3)) return null;
   const { zoom, ...turns } = shot;
   const moves = { ...turns, ...(zoom && !fixedZoom(pic) ? { zoom } : {}) };
-  return Object.keys(moves).length ? { start, end, moves } : null;
+  return anyMove(moves) ? { start, end, moves } : null;
 }
 
 /**
