@@ -1345,7 +1345,8 @@ export function soundCuts(chunks, fps) {
 /**
  * Where source seconds land in the output of `segments` (planSegments) kept in `ranges` (keptFrameRanges) at `fps`, when
  * a shot has a speed ramp: `toOutput(t)`, straight between the pieces the render plays (soundCuts), a skipped second
- * where its skip is. Null without a ramp: then the output is the kept ranges back to back.
+ * where its skip is, and those `pieces` ({start, end} of the source, `out` where they start in the output, `len` how
+ * long they play there). Null without a ramp: then the output is the kept ranges back to back.
  */
 export function outputClock(segments, { totalFrames, fps, ranges }) {
   if (!segments.some((seg) => seg.speed)) return null;
@@ -1358,6 +1359,7 @@ export function outputClock(segments, { totalFrames, fps, ranges }) {
   }
   return {
     total: out,
+    pieces,
     toOutput(t) {
       for (const p of pieces) {
         if (t <= p.start) return p.out;
