@@ -23,7 +23,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { containerLimits, renderFromEdl } from '../src/edl.js';
-import { buildEquirectProxy, buildFlatProxy } from '../src/matrix.js';
+import { buildEquirectProxy, buildFlatProxy, steadyFrameRate } from '../src/matrix.js';
 import { stitchGopro } from '../src/gopro.js';
 import { captureTelemetry, captureOrientation, orientationLogLine } from '../src/telemetry.js';
 import { startDiskWatch } from '../src/ffmpegTools.js';
@@ -1252,6 +1252,16 @@ async function main() {
         stats.ffmpeg(stitchRun?.peak);
         log('GoPro .360 stitched to equirectangular');
         if (source_upload) sourceUploaded = await stats.timed('upload', () => uploadParts(media, source_upload, 'stitched source', { cache: true }));
+      } else if (source_upload) {
+        // A proxy job with source_upload: the source has a variable frame rate (a phone's video). It is made steady
+        // once, and that steady video replaces the source in object storage, so every later job reads a steady one.
+        media = path.join(dir, 'steady.mp4');
+        await stats.timed('steady', () => steadyFrameRate(src, media, {
+          onProgress: (frac) => report({ phase: 'steady', progress: Math.round(frac * 100) }),
+          log,
+        }));
+        stats.ffmpeg(1);
+        sourceUploaded = await stats.timed('upload', () => uploadParts(media, source_upload, 'steady source', { cache: true }));
       }
       const proxyFile = path.join(dir, 'proxy.mp4');
       const buildProxy = mode === '360' ? buildEquirectProxy : buildFlatProxy;

@@ -308,16 +308,42 @@ function parseRate(raw) {
 }
 
 /**
+ * Whether the stream has a variable frame rate (a phone's video, say): its r_frame_rate disagrees with its average.
+ * A doubled (or other integer) r_frame_rate is how some containers label a constant picture rate, and is not VFR.
+ */
+export function variableFrameRate(stream) {
+  const avg = parseRate(stream?.avg_frame_rate);
+  const raw = parseRate(stream?.r_frame_rate);
+  return Boolean(avg && raw && !integerRateMultiple(raw.fps, avg.fps));
+}
+
+/** The usual picture rates, as fractions: a variable rate is made steady at the nearest of them. */
+const STEADY_RATES = [[24000, 1001], [24, 1], [25, 1], [30000, 1001], [30, 1], [48, 1], [50, 1], [60000, 1001], [60, 1], [120000, 1001], [120, 1]];
+
+/**
+ * The steady rate for a variable-rate stream: the rate it is labelled with when that is a usual one within 3 % of its
+ * average (a phone's 30 fps that averages 29.6 in low light is 30), else the usual rate nearest its average within
+ * 3 %, else its average. `{ num, den }`.
+ */
+export function steadyRate(stream) {
+  const avg = parseRate(stream?.avg_frame_rate);
+  if (!avg) throw new Error('could not read the video frame rate');
+  const raw = parseRate(stream?.r_frame_rate);
+  const usual = raw && STEADY_RATES.find(([num, den]) => num * raw.den === den * raw.num);
+  if (usual && Math.abs(raw.fps - avg.fps) / avg.fps <= 0.03) return { num: usual[0], den: usual[1] };
+  const near = STEADY_RATES.map(([num, den]) => ({ num, den, off: Math.abs(num / den - avg.fps) / avg.fps })).sort((a, b) => a.off - b.off)[0];
+  return near.off <= 0.03 ? { num: near.num, den: near.den } : { num: avg.num, den: avg.den };
+}
+
+/**
  * Frame count and duration from the video stream. avg_frame_rate is the
- * rate. A real gap between avg and r is variable frame rate and is rejected.
+ * rate. A variable frame rate is refused: the upload makes such a source steady first (matrix.js steadyFrameRate).
  */
 export function videoTiming(stream) {
   if (!stream) throw new Error('could not read the video stream');
   const avg = parseRate(stream.avg_frame_rate);
   const raw = parseRate(stream.r_frame_rate);
-  // A doubled (or other integer) r_frame_rate is how some containers label
-  // a constant picture rate. Anything else that disagrees with the average is VFR.
-  if (avg && raw && !integerRateMultiple(raw.fps, avg.fps)) {
+  if (variableFrameRate(stream)) {
     throw new Error('variable frame rate sources are not supported');
   }
   const counted = Number(stream.nb_frames);

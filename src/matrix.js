@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { run, FFMPEG, probe } from './encoder.js';
 import { containerLimits } from './edl.js';
-import { videoTiming, reconnectArgs } from './ffmpegTools.js';
+import { videoTiming, reconnectArgs, variableFrameRate, steadyRate } from './ffmpegTools.js';
 import { FORMATS, getFormat, ROLL_LIMIT, FOV_RANGES, BULGE_SIDES, bulgeOf, hasBulge, clampFov, projectionOf } from './formats.js';
 import { flatProxySize } from './flatCameras.js';
 
@@ -347,6 +347,43 @@ export async function buildEquirectProxy(src, proxyOut, { onProgress, signal, lo
  * `flatProxySize`, aspect kept, source frame rate kept as an exact fraction
  * so previews share its time_base, audio copied (or encoded to AAC).
  */
+/**
+ * A video with a variable frame rate (a phone's) made steady, once, as it is uploaded: every frame at `steadyRate`,
+ * frames repeated or dropped by their times so sound and picture stay together. The picture is encoded again at high
+ * quality; the rotation it is shown at, its sound and its length are kept. Returns `{ num, den }`, the new rate.
+ */
+export async function steadyFrameRate(src, out, { onProgress, signal, log } = {}) {
+  const info = await probe(src);
+  const video = info.streams.find((s) => s.codec_type === 'video');
+  if (!video) throw new Error(`${src} has no video stream`);
+  if (!variableFrameRate(video)) throw new Error(`${src} already has a steady frame rate`);
+  const rate = steadyRate(video);
+  const duration = Number(info.format?.duration) || 0;
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  const args = [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    ...reconnectArgs(src),
+    // The rotation stays a tag, as it came: the picture is not turned, so its width and height do not change.
+    '-noautorotate',
+    '-i', src,
+  ];
+  if (onProgress && duration) args.push('-progress', 'pipe:1');
+  args.push(
+    '-map', '0:v:0', '-map', '0:a?',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', '-pix_fmt', 'yuv420p',
+    '-fps_mode', 'cfr', '-r', `${rate.num}/${rate.den}`,
+    '-c:a', 'copy',
+    '-movflags', '+faststart', out,
+  );
+  const started = Date.now();
+  await run(FFMPEG, args, {
+    signal,
+    onProgress: onProgress && duration ? (secs) => onProgress(Math.min(1, Math.max(0, secs / duration))) : undefined,
+  });
+  log?.(`variable frame rate (${video.avg_frame_rate} average) made steady at ${rate.num}/${rate.den}, ${((Date.now() - started) / 1000).toFixed(1)}s`);
+  return rate;
+}
+
 export async function buildFlatProxy(src, proxyOut, { onProgress, signal, log } = {}) {
   if (!proxyOut) throw new Error('a flat proxy needs an output path');
   const info = await probe(src);
