@@ -84,6 +84,28 @@ function videoStreams(info) {
   return (info?.streams || []).filter((s) => s.codec_type === 'video');
 }
 
+/** A cover picture or a single still frame stored as a video track: players do not play it as the video. */
+function isPicture(stream) {
+  if (stream.disposition?.attached_pic === 1) return true;
+  return ['mjpeg', 'png', 'bmp', 'gif', 'webp'].includes(stream.codec_name) && Number(stream.nb_frames) <= 1;
+}
+
+/** Every track of a probe on one line, for the log: what was in the file when it is used or refused. */
+export function describeTracks(info) {
+  const streams = info?.streams || [];
+  if (!streams.length) return 'no tracks';
+  return streams.map((s) => {
+    const parts = [`#${s.index} ${s.codec_type}/${s.codec_name || '?'}`];
+    if (s.codec_type === 'video') parts.push(`${s.width}x${s.height}`, `frames=${s.nb_frames ?? '?'}`, `rate=${s.avg_frame_rate || '?'}`, `dur=${s.duration ?? '?'}`);
+    if (s.codec_type === 'audio') parts.push(`${s.channels ?? '?'}ch`, `${s.sample_rate ?? '?'}Hz`);
+    if (s.codec_tag_string) parts.push(`tag=${s.codec_tag_string}`);
+    const flags = Object.entries(s.disposition || {}).filter(([, v]) => v === 1).map(([k]) => k);
+    if (flags.length) parts.push(`[${flags.join(',')}]`);
+    if (s.tags?.handler_name) parts.push(`handler=${JSON.stringify(s.tags.handler_name)}`);
+    return parts.join(' ');
+  }).join('; ');
+}
+
 function isEquirect(stream) {
   const aspect = stream.width / stream.height;
   return aspect >= 1.8 && aspect <= 2.2;
@@ -195,30 +217,26 @@ function stitchVideoArgs({ threads, preset, num, den, frames, filter, src, seek,
  * What an upload is. `{ kind: 'gopro' }` needs a stitch; `{ kind: 'equirect' }`
  * is ready for the 360 camera matrix; `{ kind: 'flat', width, height }` is
  * one ordinary video (crop windows, once the upload allowed it); `{ error }`
- * is a file this server cannot use.
+ * is a file this server cannot use. `track` is which video track (0 = the first)
+ * is the video: cover pictures and further tracks are left out.
  */
 export function describeFootage(info) {
-  const videos = videoStreams(info);
-  if (!videos.length) return { error: 'uploaded file has no video stream' };
+  const all = videoStreams(info);
+  if (!all.length) return { error: 'uploaded file has no video stream' };
+  const videos = all.filter((s) => !isPicture(s));
+  if (!videos.length) return { error: 'uploaded file has only a cover picture, no video' };
   const lenses = videos.filter((s) => profileFor(s.width, s.height));
   const profile = lenses.length >= 2 ? profileFor(lenses[0].width, lenses[0].height) : null;
   const paired = profile && lenses.filter((s) => s.width === profile.width && s.height === profile.height);
   if (paired && paired.length >= 2) return { kind: 'gopro', lenses: paired.slice(0, 2), profile };
+  // As editors and players do: the first video track that is not a picture is the video, the rest are left out.
   const main = videos[0];
-  if (isEquirect(main)) return { kind: 'equirect' };
-  if (videos.length >= 2) {
-    const sizes = videos.map((v) => `${v.width}x${v.height}`).join(', ');
-    const known = PROFILES.map((p) => `${p.width}x${p.height}`).join(' or ');
-    return {
-      error:
-        `this file has ${videos.length} video tracks (${sizes}). ` +
-        `A GoPro .360 needs two tracks of ${known}; an equirectangular mp4 is one ~2:1 video`,
-    };
-  }
+  const track = all.indexOf(main);
   if (!(main.width > 0) || !(main.height > 0)) {
     return { error: 'uploaded file has no video size' };
   }
-  return { kind: 'flat', width: main.width, height: main.height };
+  if (isEquirect(main)) return { kind: 'equirect', track };
+  return { kind: 'flat', width: main.width, height: main.height, track };
 }
 
 /** Bytes the stitch needs free: about 2.5× the stitched master, the audio file, and 1 GB. */
