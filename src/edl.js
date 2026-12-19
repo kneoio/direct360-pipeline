@@ -229,14 +229,14 @@ function curvePoints(raw, max = PAN_CURVE_POINTS[1]) {
  * MOVE_REACH and 0 as much the other way (degrees; `zoom` in doublings). Both ends stay on 50, so the pan still starts
  * and ends exactly on its cameras. The web editor's plan.js is the same.
  */
-export const MOVE_REACH = { yaw: 60, pitch: 60, roll: 45, zoom: 1 };
+export const MOVE_REACH = { yaw: 360, pitch: 180, roll: 360, zoom: 1 };
 export const MOVE_CHANNELS = Object.keys(MOVE_REACH);
 const MOVE_REST = 50;
 /**
  * A tracked shot's moves (`reach: 'wide'`, a tracker's path): pan all the way round, tilt from any camera to either pole
  * (held at ±90), zoom three doublings either way (held to the lens), with up to TRACK_POINTS_MAX points a curve.
  */
-export const MOVE_REACH_WIDE = { yaw: 180, pitch: 180, roll: 45, zoom: 3 };
+export const MOVE_REACH_WIDE = { yaw: 360, pitch: 180, roll: 360, zoom: 3 };
 export const TRACK_POINTS_MAX = 64;
 /** The reach of `moves`: the wide one for a tracked shot's. */
 export const reachOf = (moves) => (moves?.reach === 'wide' ? MOVE_REACH_WIDE : MOVE_REACH);
