@@ -4,10 +4,12 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { moveAt, panPose, panView, planChunks, planSegments, renderFromEdl, sanitizeEdl, sanitizePanMoves } from '../src/edl.js';
+import { MOVE_REACH, moveAt, panPose, panView, planChunks, planSegments, renderFromEdl, sanitizeEdl, sanitizePanMoves } from '../src/edl.js';
 
 /** Out to `level` in the middle and softly back. */
 const bump = (level) => [{ at: 0, level: 50, slope: 0 }, { at: 0.5, level, slope: 0 }, { at: 1, level: 50, slope: 0 }];
+/** The level a move's curve is at to add `deg` degrees. */
+const L = (channel, deg) => 50 + (deg / MOVE_REACH[channel]) * 50;
 const near = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} ${b}`);
 const plan = (panMoves, { speed = 15, yaws = [0, 60], pitches = [0, 0], fovs, projections, extra = {} } = {}) => planSegments(
   [{ t: 0, camera: 1 }, { t: 12, camera: 2, panSpeed: speed, ...(panMoves ? { panMoves } : {}), ...extra }], yaws, pitches, 14, false, null, fovs, { projections },
@@ -16,8 +18,8 @@ const poses = (seg, frames = 241) => Array.from({ length: frames }, (_, n) => pa
 const chunk = (seg) => planChunks([seg], { totalFrames: 60, fps: 30, chunkSeconds: 4 })[0];
 
 test('every move starts and ends exactly on the cameras, each with its own timing', () => {
-  const late = [{ at: 0, level: 50 }, { at: 0.5, level: 50 }, { at: 0.75, level: 70 }, { at: 1, level: 50 }];
-  const seg = plan({ yaw: bump(60), pitch: bump(75), roll: late, zoom: bump(75) });
+  const late = [{ at: 0, level: 50 }, { at: 0.5, level: 50 }, { at: 0.75, level: L('roll', 18) }, { at: 1, level: 50 }];
+  const seg = plan({ yaw: bump(L('yaw', 12)), pitch: bump(L('pitch', 30)), roll: late, zoom: bump(75) });
   assert.equal(seg.dur, plan(null).dur, 'the pan keeps its length');
   const list = poses(seg);
   assert.deepEqual([list[0].yaw, list[0].pitch, list[0].roll, list[0].zoomed], [0, 0, 0, 100]);
@@ -35,7 +37,7 @@ test('every move starts and ends exactly on the cameras, each with its own timin
 
 test('a move is as far as it is drawn, however short or fast its pan', () => {
   for (const opt of [{}, { speed: 60 }]) {
-    const list = poses(plan({ yaw: bump(0), pitch: bump(100), roll: bump(80), zoom: bump(60) }, opt));
+    const list = poses(plan({ yaw: bump(L('yaw', -60)), pitch: bump(L('pitch', 60)), roll: bump(L('roll', 27)), zoom: bump(60) }, opt));
     near(list[120].yaw, -30);
     near(list[120].pitch, 60);
     near(list[120].roll, 27);
@@ -100,8 +102,8 @@ for (const [label, extra] of [['plain', {}], ['stabilized', STAB]]) {
         return { lean: Math.atan2(gx, -gy) * 180 / Math.PI };
       };
       const plain = await render(null, 'plain.mp4');
-      const up = await render({ pitch: bump(75) }, 'up.mp4');
-      const lean = await render({ roll: bump(50 + (20 / 45) * 50) }, 'lean.mp4');
+      const up = await render({ pitch: bump(L('pitch', 30)) }, 'up.mp4');
+      const lean = await render({ roll: bump(L('roll', 20)) }, 'lean.mp4');
       // The pan is 3 s, from 2 s to 5 s: middle at 3.5 s. 30 degrees up is a sixth of the 255 grey levels.
       assert.ok(Math.abs(grey(frame(up, 35)) - grey(frame(plain, 35)) - 42.5) < 5);
       assert.ok(Math.abs(Math.abs(slopes(frame(lean, 35)).lean) - 20) < 3, `${slopes(frame(lean, 35)).lean}`);

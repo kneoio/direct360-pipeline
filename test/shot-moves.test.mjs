@@ -4,14 +4,16 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { TRACK_POINTS_MAX, cameraTimeline, panPose, planChunks, planSegments, renderFromEdl, sanitizeEdl, sanitizeShotMoves, shotOf } from '../src/edl.js';
+import { MOVE_REACH, MOVE_REACH_WIDE, TRACK_POINTS_MAX, cameraTimeline, panPose, planChunks, planSegments, renderFromEdl, sanitizeEdl, sanitizeShotMoves, shotOf } from '../src/edl.js';
 
 const near = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} ${b}`);
+/** The level a move's curve is at to add `deg` degrees. */
+const L = (channel, deg, reach = MOVE_REACH) => 50 + (deg / reach[channel]) * 50;
 /** From `a` to `b`, softly. */
 const ramp = (a, b) => [{ at: 0, level: a, slope: 0 }, { at: 1, level: b, slope: 0 }];
 const plan = (edl, { ranges = null, duration = 10, ...opts } = {}) => planSegments(edl, [0, 60], [0, 0], duration, false, null, opts.fovs ?? null, { withCameras: true, ranges, ...opts });
 const spans = (segs) => segs.map((s) => [s.own ?? s.type, +s.start.toFixed(6), +(s.start + s.dur).toFixed(6)]);
-const shot = { pitch: ramp(80, 50), yaw: ramp(50, 20) };
+const shot = { pitch: ramp(L('pitch', 36), 50), yaw: ramp(50, L('yaw', -36)) };
 const poses = (seg, frames = 61) => Array.from({ length: frames }, (_, n) => panPose(seg.fromYaw, seg.toYaw, seg.fromPitch, seg.toPitch, n, frames, { curve: seg.panCurve, moves: seg.panMoves, fromRoll: seg.fromRoll, toRoll: seg.toRoll, fromFov: seg.fromFov, toFov: seg.toFov, projection: seg.projection }));
 
 test('a shot\'s curves move its camera over its whole bar, from where it starts to where it ends', () => {
@@ -29,7 +31,7 @@ test('a shot\'s curves move its camera over its whole bar, from where it starts 
 
 test('a shot runs over a skip in its bar: the same numbers as the web editor\'s test/pan-moves.test.mjs', () => {
   const ranges = [{ start: 1, end: 4 }, { start: 6, end: 9 }];
-  const segs = plan([{ t: 0, camera: 1, shotMoves: { pitch: ramp(80, 50) } }, { t: 6, camera: 2, shotMoves: { yaw: ramp(50, 45) } }], { ranges });
+  const segs = plan([{ t: 0, camera: 1, shotMoves: { pitch: ramp(L('pitch', 36), 50) } }, { t: 6, camera: 2, shotMoves: { yaw: ramp(50, L('yaw', -6)) } }], { ranges });
   assert.deepEqual(spans(segs), [['shot', 0, 6], ['shot', 6, 10]]);
   near(poses(segs[1]).at(-1).yaw, 54);
 });
@@ -64,8 +66,8 @@ for (const [label, extra] of [['plain', {}], ['in short chunks', { chunkSeconds:
       // A vertical grey ramp: brightness says the latitude.
       ff(['-f', 'lavfi', '-i', 'color=c=black:s=1024x512:r=10:d=6', '-vf', "geq=lum='235-219*Y/H':cb=128:cr=128", '-c:v', 'libx264', '-crf', '8', '-pix_fmt', 'yuv420p', src]);
       const out = path.join(dir, 'out.mp4');
-      const pitch = [{ at: 0, level: 75, slope: 0 }, { at: 1 / 3, level: 50, slope: 0 }, { at: 2 / 3, level: 50, slope: 0 }, { at: 1, level: 25, slope: 0 }];
-      const roll = [{ at: 0, level: 50, slope: 0 }, { at: 2 / 3, level: 50, slope: 0 }, { at: 1, level: 60, slope: 0 }];
+      const pitch = [{ at: 0, level: L('pitch', 30), slope: 0 }, { at: 1 / 3, level: 50, slope: 0 }, { at: 2 / 3, level: 50, slope: 0 }, { at: 1, level: L('pitch', -30), slope: 0 }];
+      const roll = [{ at: 0, level: 50, slope: 0 }, { at: 2 / 3, level: 50, slope: 0 }, { at: 1, level: L('roll', 9), slope: 0 }];
       await renderFromEdl(src, out, [{ t: 0, camera: 1, shotMoves: { pitch, roll } }], { yaws: [0, 45], pitches: [0, 0], fovs: [60, 60], format: 'youtube', width: 320, height: 180, includeAudio: false, watermark: false, ...extra });
       const grey = [...ff(['-i', out, '-vf', 'crop=2:2:160:90,scale=1:1', '-vsync', '0', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'])];
       assert.equal(grey.length, 60);
@@ -81,7 +83,7 @@ for (const [label, extra] of [['plain', {}], ['in short chunks', { chunkSeconds:
 
 test('a tracked shot (reach wide) turns all the way round, tilts to a pole and holds a tracker\'s many points; without it the old reach stays', () => {
   const path = (n, f) => Array.from({ length: n }, (_, i) => ({ at: i / (n - 1), level: f(i / (n - 1)) }));
-  const tracked = { reach: 'wide', yaw: path(40, (x) => 50 + 50 * x), pitch: path(40, (x) => 50 + 40 * x), zoom: path(40, (x) => 50 + 50 * x / 3) };
+  const tracked = { reach: 'wide', yaw: path(40, (x) => L('yaw', 180 * x, MOVE_REACH_WIDE)), pitch: path(40, (x) => 50 + 40 * x), zoom: path(40, (x) => 50 + 50 * x / 3) };
   assert.deepEqual(Object.keys(sanitizeShotMoves(tracked)).sort(), ['pitch', 'reach', 'yaw', 'zoom']);
   assert.equal(sanitizeShotMoves({ ...tracked, reach: undefined }), null, 'more than 12 points needs reach wide');
   assert.equal(sanitizeShotMoves({ reach: 'wide', yaw: path(TRACK_POINTS_MAX + 1, () => 60) }), null);
