@@ -1519,9 +1519,9 @@ export function splitFrameRange(totalFrames, fps, workers) {
   return bounds.slice(0, -1).map((start, i) => ({ startFrame: start, frames: bounds[i + 1] - start }));
 }
 
-/** Same mark the old full-file pass used: 22% of the width, 3% margin, 60% opacity, bottom-right. */
+/** Same mark the old full-file pass used: 16.5% of the width, 3% margin, 60% opacity, bottom-right. */
 function watermarkOverlay(width, height, base) {
-  const wmW = Math.max(2, Math.round(width * 0.22) & ~1);
+  const wmW = Math.max(2, Math.round(width * 0.165) & ~1);
   const margin = Math.max(4, Math.round(Math.min(width, height) * 0.03));
   const filter = `[1:v]scale=${wmW}:-1,format=rgba,colorchannelmixer=aa=0.6[wm];`
     + `${base}[wm]overlay=W-w-${margin}:H-h-${margin}`;
