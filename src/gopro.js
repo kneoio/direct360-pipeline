@@ -273,10 +273,10 @@ export function gpuStitchCq(env = process.env) {
   return cq;
 }
 
-function runGpuStitch(src, out, cq, frames, { signal, onProgress }) {
+function runGpuStitch(src, out, cq, frames, proxy, { signal, onProgress }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(stoppedError()); return; }
-    const child = spawn(process.env.D360_GPU_STITCH || 'gpu-stitch', [src, out, '0', String(cq)], {
+    const child = spawn(process.env.D360_GPU_STITCH || 'gpu-stitch', [src, out, '0', String(cq), ...(proxy ? [proxy] : [])], {
       stdio: ['ignore', 'ignore', 'pipe'],
       // See gpu-stitch/nvenc_one_gpu.c.
       env: { ...process.env, LD_PRELOAD: '/usr/local/lib/libnvenc_one_gpu.so' },
@@ -306,15 +306,16 @@ function runGpuStitch(src, out, cq, frames, { signal, onProgress }) {
 }
 
 /** The whole clip on the GPU, then the audio muxed in. */
-async function stitchGoproGpu(src, out, { info, front, audio, clipFrames, clipDuration, fps, onProgress, signal, log }) {
+async function stitchGoproGpu(src, out, { info, front, audio, clipFrames, clipDuration, fps, proxyOut, onProgress, signal, log }) {
   const cq = gpuStitchCq();
   fs.mkdirSync(path.dirname(out), { recursive: true });
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'd360-stitch-'));
   const watch = startDiskWatch(tmp);
   try {
     const video = path.join(tmp, 'video.mp4');
+    const proxyVideo = proxyOut ? path.join(tmp, 'proxy.mp4') : null;
     const started = Date.now();
-    await runGpuStitch(src, video, cq, clipFrames, { signal, onProgress });
+    await runGpuStitch(src, video, cq, clipFrames, proxyVideo, { signal, onProgress });
     log?.(`gpu stitch cq ${cq}, ${clipFrames} frames in ${((Date.now() - started) / 1000).toFixed(1)}s`);
     let audioFile = null;
     let audioMs = 0;
@@ -334,10 +335,16 @@ async function stitchGoproGpu(src, out, { info, front, audio, clipFrames, clipDu
     fs.writeFileSync(listFile, `file '${video.replace(/'/g, "'\\''")}'\n`);
     const concatStarted = Date.now();
     await run(FFMPEG, concatFaststartArgs({ listFile, audioFile, out }), { signal });
+    if (proxyOut) {
+      const proxyList = path.join(tmp, 'proxy.txt');
+      fs.writeFileSync(proxyList, `file '${proxyVideo.replace(/'/g, "'\\''")}'\n`);
+      await run(FFMPEG, concatFaststartArgs({ listFile: proxyList, audioFile, out: proxyOut }), { signal });
+    }
     const concatMs = Date.now() - concatStarted;
     await assertOutputVideo(out, { frames: clipFrames, duration: clipDuration, fps, what: 'stitch' });
+    if (proxyOut) await assertOutputVideo(proxyOut, { frames: clipFrames, duration: clipDuration, fps, what: 'preview proxy' });
     watch.note();
-    return { file: out, frames: clipFrames, chunks: 1, preset: 'gpu', crf: cq, peak: 1, peakDisk: watch.peakDisk, peakMem: watch.peakMem, peakRss: watch.peakRss, audioMs, concatMs };
+    return { proxy: proxyOut || null, file: out, frames: clipFrames, chunks: 1, preset: 'gpu', crf: cq, peak: 1, peakDisk: watch.peakDisk, peakMem: watch.peakMem, peakRss: watch.peakRss, audioMs, concatMs };
   } finally {
     watch.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -353,7 +360,7 @@ async function stitchGoproGpu(src, out, { info, front, audio, clipFrames, clipDu
  * IDR. The join is `concat -c copy`. `+faststart` is applied on that final
  * file only.
  */
-export async function stitchGopro(src, out, { onProgress, signal, log } = {}) {
+export async function stitchGopro(src, out, { proxyOut = null, onProgress, signal, log } = {}) {
   const info = await probe(src);
   const footage = describeFootage(info);
   if (footage.kind !== 'gopro') throw new Error(footage.error || 'not a GoPro MAX .360 file');
@@ -373,7 +380,7 @@ export async function stitchGopro(src, out, { onProgress, signal, log } = {}) {
   requireFreeDisk(os.tmpdir(), stitchWorkBytes({ stitchedBytes, audioBytes }));
   if (stitchEngine() === 'gpu') {
     return stitchGoproGpu(src, out, {
-      info: { duration }, front, audio, clipFrames: totalFrames, clipDuration: duration, fps: num / den, onProgress, signal, log,
+      info: { duration }, front, audio, clipFrames: totalFrames, clipDuration: duration, fps: num / den, proxyOut, onProgress, signal, log,
     });
   }
   const preset = stitchPreset();

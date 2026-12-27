@@ -1,7 +1,7 @@
 // GoPro MAX `.360` to equirectangular HEVC, all on an NVIDIA GPU: NVDEC decodes both lenses,
 // a CUDA kernel blends and projects them, NVENC encodes. Frames stay in GPU memory.
 //
-//   gpu-stitch input.360 output.mp4 [seconds] [cq]
+//   gpu-stitch input.360 output.mp4 [seconds] [cq] [proxy.mp4]
 #include <cuda_runtime.h>
 #include <deque>
 #include <sys/resource.h>
@@ -101,6 +101,90 @@ __global__ void chromaKernel(const Entry *lut, Plane pl, uint8_t *out, int outPi
   }
 }
 
+__global__ void shrinkKernel(const uint8_t *in, int inPitch, int iw, int ih, uint8_t *out, int outPitch, int ow, int oh, int channels) {
+  int x = blockIdx.x * BLOCK + threadIdx.x, y = blockIdx.y * BLOCK + threadIdx.y;
+  if (x >= ow || y >= oh) return;
+  int x0 = x * iw / ow, x1 = (x + 1) * iw / ow, y0 = y * ih / oh, y1 = (y + 1) * ih / oh;
+  int area = (x1 - x0) * (y1 - y0);
+  for (int c = 0; c < channels; c++) {
+    int sum = 0;
+    for (int j = y0; j < y1; j++)
+      for (int i = x0; i < x1; i++) sum += in[(size_t)j * inPitch + i * channels + c];
+    out[(size_t)y * outPitch + x * channels + c] = (uint8_t)((sum + area / 2) / area);
+  }
+}
+
+static const int PROXY_W = 2048, PROXY_H = 1024;
+
+struct Output {
+  AVBufferRef *pool;
+  AVCodecContext *enc;
+  AVFormatContext *mux;
+  AVStream *ost;
+  AVPacket *pkt;
+};
+
+static Output makeOutput(AVBufferRef *device, const char *encoder, const char *path, int w, int h, AVRational rate) {
+  Output o{};
+  o.pool = av_hwframe_ctx_alloc(device);
+  AVHWFramesContext *fc = (AVHWFramesContext *)o.pool->data;
+  fc->format = AV_PIX_FMT_CUDA;
+  fc->sw_format = AV_PIX_FMT_NV12;
+  fc->width = w;
+  fc->height = h;
+  fc->initial_pool_size = 8;
+  CHECK(av_hwframe_ctx_init(o.pool));
+
+  const AVCodec *codec = avcodec_find_encoder_by_name(encoder);
+  if (!codec) throw std::runtime_error(std::string("this ffmpeg has no ") + encoder);
+  o.enc = avcodec_alloc_context3(codec);
+  o.enc->width = w;
+  o.enc->height = h;
+  o.enc->pix_fmt = AV_PIX_FMT_CUDA;
+  o.enc->hw_frames_ctx = av_buffer_ref(o.pool);
+  o.enc->time_base = av_inv_q(rate);
+  o.enc->framerate = rate;
+  o.enc->color_range = AVCOL_RANGE_MPEG;
+  o.enc->bit_rate = 0;
+  // With B-frames a few output frames came out as a neighbouring frame, a different few on every run.
+  o.enc->max_b_frames = 0;
+  av_opt_set(o.enc->priv_data, "preset", "p4", 0);
+  av_opt_set(o.enc->priv_data, "rc", "vbr", 0);
+  CHECK(avformat_alloc_output_context2(&o.mux, nullptr, nullptr, path));
+  if (o.mux->oformat->flags & AVFMT_GLOBALHEADER) o.enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+  return o;
+}
+
+static void openOutput(Output &o, const char *path, uint32_t tag, AVRational rate) {
+  CHECK(avcodec_open2(o.enc, o.enc->codec, nullptr));
+  o.ost = avformat_new_stream(o.mux, nullptr);
+  CHECK(avcodec_parameters_from_context(o.ost->codecpar, o.enc));
+  o.ost->time_base = o.enc->time_base;
+  o.ost->avg_frame_rate = rate;
+  o.ost->codecpar->codec_tag = tag;
+  CHECK(avio_open(&o.mux->pb, path, AVIO_FLAG_WRITE));
+  CHECK(avformat_write_header(o.mux, nullptr));
+  o.pkt = av_packet_alloc();
+}
+
+static void encode(Output &o, AVFrame *frame) {
+  CHECK(avcodec_send_frame(o.enc, frame));
+  for (;;) {
+    int r = avcodec_receive_packet(o.enc, o.pkt);
+    if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) return;
+    CHECK(r);
+    av_packet_rescale_ts(o.pkt, o.enc->time_base, o.ost->time_base);
+    o.pkt->stream_index = o.ost->index;
+    CHECK(av_interleaved_write_frame(o.mux, o.pkt));
+  }
+}
+
+static void finish(Output &o) {
+  encode(o, nullptr);
+  CHECK(av_write_trailer(o.mux));
+  avio_closep(&o.mux->pb);
+}
+
 static enum AVPixelFormat pickCuda(AVCodecContext *, const enum AVPixelFormat *fmts) {
   for (; *fmts != AV_PIX_FMT_NONE; fmts++)
     if (*fmts == AV_PIX_FMT_CUDA) return *fmts;
@@ -116,12 +200,13 @@ static Entry *uploadLut(const std::vector<Entry> &lut) {
 
 int main(int argc, char **argv) try {
   if (argc < 3) {
-    fprintf(stderr, "usage: gpu-stitch input.360 output.mp4 [seconds] [cq]\n");
+    fprintf(stderr, "usage: gpu-stitch input.360 output.mp4 [seconds] [cq] [proxy.mp4]\n");
     return 1;
   }
   const char *src = argv[1], *out = argv[2];
   double seconds = argc > 3 ? atof(argv[3]) : 0;
   const char *cq = argc > 4 ? argv[4] : "26";
+  const char *proxyOut = argc > 5 ? argv[5] : nullptr;
 
   // A context current on this thread, which ffmpeg then shares.
   CUDA(cudaSetDevice(0));
@@ -163,58 +248,24 @@ int main(int argc, char **argv) try {
   const int ow = pr.face * 3, oh = ow / 2, cw = ow / 2, ch = oh / 2;
   printf("lut %.1fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 
-  AVBufferRef *pool = av_hwframe_ctx_alloc(device);
-  AVHWFramesContext *fc = (AVHWFramesContext *)pool->data;
-  fc->format = AV_PIX_FMT_CUDA;
-  fc->sw_format = AV_PIX_FMT_NV12;
-  fc->width = ow;
-  fc->height = oh;
-  fc->initial_pool_size = 8;
-  CHECK(av_hwframe_ctx_init(pool));
+  Output master = makeOutput(device, "hevc_nvenc", out, ow, oh, rate);
+  master.enc->rc_max_rate = 400000000;
+  master.enc->rc_buffer_size = 800000000;
+  av_opt_set(master.enc->priv_data, "cq", cq, 0);
+  openOutput(master, out, MKTAG('h', 'v', 'c', '1'), rate);
 
-  const AVCodec *encCodec = avcodec_find_encoder_by_name("hevc_nvenc");
-  if (!encCodec) throw std::runtime_error("this ffmpeg has no hevc_nvenc");
-  AVCodecContext *enc = avcodec_alloc_context3(encCodec);
-  enc->width = ow;
-  enc->height = oh;
-  enc->pix_fmt = AV_PIX_FMT_CUDA;
-  enc->hw_frames_ctx = av_buffer_ref(pool);
-  enc->time_base = av_inv_q(rate);
-  enc->framerate = rate;
-  enc->color_range = AVCOL_RANGE_MPEG;
-  enc->bit_rate = 0;
-  // With B-frames a few output frames came out as a neighbouring frame, a different few on every run.
-  enc->max_b_frames = 0;
-  // Without a higher cap NVENC stops at 50 Mbit/s and cq has no effect.
-  enc->rc_max_rate = 400000000;
-  enc->rc_buffer_size = 800000000;
-  av_opt_set(enc->priv_data, "preset", "p4", 0);
-  av_opt_set(enc->priv_data, "rc", "vbr", 0);
-  av_opt_set(enc->priv_data, "cq", cq, 0);
+  Output proxy{};
+  if (proxyOut) {
+    proxy = makeOutput(device, "h264_nvenc", proxyOut, PROXY_W, PROXY_H, rate);
+    proxy.enc->rc_max_rate = 2500000;
+    proxy.enc->rc_buffer_size = 5000000;
+    proxy.enc->gop_size = (int)lround(av_q2d(rate));
+    av_opt_set(proxy.enc->priv_data, "cq", "30", 0);
+    av_opt_set(proxy.enc->priv_data, "no-scenecut", "1", 0);
+    openOutput(proxy, proxyOut, MKTAG('a', 'v', 'c', '1'), rate);
+  }
 
-  AVFormatContext *mux = nullptr;
-  CHECK(avformat_alloc_output_context2(&mux, nullptr, nullptr, out));
-  if (mux->oformat->flags & AVFMT_GLOBALHEADER) enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-  CHECK(avcodec_open2(enc, encCodec, nullptr));
-  AVStream *ost = avformat_new_stream(mux, nullptr);
-  CHECK(avcodec_parameters_from_context(ost->codecpar, enc));
-  ost->time_base = enc->time_base;
-  ost->avg_frame_rate = rate;
-  ost->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
-  CHECK(avio_open(&mux->pb, out, AVIO_FLAG_WRITE));
-  CHECK(avformat_write_header(mux, nullptr));
-
-  AVPacket *pkt = av_packet_alloc(), *outPkt = av_packet_alloc();
-  auto drainEncoder = [&]() {
-    for (;;) {
-      int r = avcodec_receive_packet(enc, outPkt);
-      if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) return;
-      CHECK(r);
-      av_packet_rescale_ts(outPkt, enc->time_base, ost->time_base);
-      outPkt->stream_index = ost->index;
-      CHECK(av_interleaved_write_frame(mux, outPkt));
-    }
-  };
+  AVPacket *pkt = av_packet_alloc();
 
   std::deque<AVFrame *> ready[2];
   auto drainDecoder = [&](int l) {
@@ -256,7 +307,7 @@ int main(int argc, char **argv) try {
     float gainC = full ? 224.f / maxv : 255.f / maxv, center = wide ? 512.f : 128.f;
 
     AVFrame *dst = av_frame_alloc();
-    CHECK(av_hwframe_get_buffer(pool, dst, 0));
+    CHECK(av_hwframe_get_buffer(master.pool, dst, 0));
     dst->pts = n;
     dst->color_range = AVCOL_RANGE_MPEG;
 
@@ -270,16 +321,29 @@ int main(int argc, char **argv) try {
     av_frame_free(&a);
     av_frame_free(&b);
 
-    CHECK(avcodec_send_frame(enc, dst));
+    AVFrame *small = nullptr;
+    if (proxyOut) {
+      small = av_frame_alloc();
+      CHECK(av_hwframe_get_buffer(proxy.pool, small, 0));
+      small->pts = n;
+      small->color_range = AVCOL_RANGE_MPEG;
+      shrinkKernel<<<dim3((PROXY_W + BLOCK - 1) / BLOCK, (PROXY_H + BLOCK - 1) / BLOCK), block>>>(dst->data[0], dst->linesize[0], ow, oh, small->data[0], small->linesize[0], PROXY_W, PROXY_H, 1);
+      shrinkKernel<<<dim3((PROXY_W / 2 + BLOCK - 1) / BLOCK, (PROXY_H / 2 + BLOCK - 1) / BLOCK), block>>>(dst->data[1], dst->linesize[1], cw, ch, small->data[1], small->linesize[1], PROXY_W / 2, PROXY_H / 2, 2);
+      CUDA(cudaGetLastError());
+      CUDA(cudaDeviceSynchronize());
+    }
+
+    encode(master, dst);
     av_frame_free(&dst);
-    drainEncoder();
+    if (small) {
+      encode(proxy, small);
+      av_frame_free(&small);
+    }
     n++;
     if (n % 25 == 0) fprintf(stderr, "frame %ld\n", n);
   }
-  CHECK(avcodec_send_frame(enc, nullptr));
-  drainEncoder();
-  CHECK(av_write_trailer(mux));
-  avio_closep(&mux->pb);
+  finish(master);
+  if (proxyOut) finish(proxy);
 
   double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   rusage ru{};
