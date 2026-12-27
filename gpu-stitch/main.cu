@@ -183,6 +183,8 @@ int main(int argc, char **argv) try {
   enc->framerate = rate;
   enc->color_range = AVCOL_RANGE_MPEG;
   enc->bit_rate = 0;
+  // With B-frames a few output frames came out as a neighbouring frame, a different few on every run.
+  enc->max_b_frames = 0;
   // Without a higher cap NVENC stops at 50 Mbit/s and cq has no effect.
   enc->rc_max_rate = 400000000;
   enc->rc_buffer_size = 800000000;
