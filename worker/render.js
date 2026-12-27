@@ -1284,7 +1284,9 @@ async function main() {
     if (task === 'stitch') {
       // The stitch maps video and audio only, so the gpmd track is read from this download first.
       telemetryResult = await uploadTelemetry(src, telemetry_put, orientation_put);
+      const proxyFile = source_upload && proxy_upload ? path.join(dir, 'proxy.mp4') : null;
       const stitchRun = await stats.timed('stitch', () => stitchGopro(src, out, {
+        proxyOut: proxyFile,
         onProgress: (frac) => report({ phase: 'stitch', progress: Math.round(frac * 100) }),
         log,
       }));
@@ -1296,7 +1298,12 @@ async function main() {
       // result_url.
       if (source_upload) {
         sourceResult = await stats.timed('upload', () => uploadParts(out, source_upload, 'stitched source', { cache: true }));
-        console.log(JSON.stringify({ source: sourceResult, telemetry: telemetryResult, download, ...stats.report(download) }));
+        let proxyResult = null;
+        if (stitchRun?.proxy) {
+          log(`preview proxy ${fs.statSync(proxyFile).size} bytes`);
+          proxyResult = await stats.timed('upload', () => uploadParts(proxyFile, proxy_upload, 'preview proxy', { cache: true }));
+        }
+        console.log(JSON.stringify({ source: sourceResult, ...(proxyResult ? { proxy: proxyResult } : {}), telemetry: telemetryResult, download, ...stats.report(download) }));
         return;
       }
     } else if (task === 'render') {
