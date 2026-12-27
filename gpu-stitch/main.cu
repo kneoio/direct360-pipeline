@@ -146,6 +146,8 @@ static Output makeOutput(AVBufferRef *device, const char *encoder, const char *p
   o.enc->framerate = rate;
   o.enc->color_range = AVCOL_RANGE_MPEG;
   o.enc->bit_rate = 0;
+  // With B-frames a few output frames came out as a neighbouring frame, a different few on every run.
+  o.enc->max_b_frames = 0;
   av_opt_set(o.enc->priv_data, "preset", "p4", 0);
   av_opt_set(o.enc->priv_data, "rc", "vbr", 0);
   CHECK(avformat_alloc_output_context2(&o.mux, nullptr, nullptr, path));
