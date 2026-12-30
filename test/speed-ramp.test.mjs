@@ -50,7 +50,7 @@ for (const [label, moves, extra] of [
     const out = path.join(dir, 'out.mp4');
     // Twice as fast over the first 3 s, then half as fast.
     await renderFromEdl(src, out, [{ t: 0, camera: 1, shotSpeed: even(75), ...(moves ? { shotMoves: moves } : {}) }, { t: 3, camera: 1, shotSpeed: even(25) }], { yaws: [0], pitches: [0], fovs: [60], format: 'youtube', width: 160, height: 90, watermark: false, chunkSeconds: 1, log: () => {}, ...extra });
-    const grey = [...ff(['-i', out, '-vf', 'crop=2:2:80:45,scale=1:1', '-vsync', '0', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'])].map((g) => Math.round((g * 219) / 255 / 3));
+    const grey = [...ff(['-i', out, '-vf', 'crop=2:2:80:45,scale=1:1', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'])].map((g) => Math.round((g * 219) / 255 / 3));
     assert.equal(grey.length, 15 + 60);
     assert.deepEqual(grey.slice(0, 5), [0, 2, 4, 6, 8]);
     assert.deepEqual(grey.slice(15, 21), [30, 30, 31, 31, 32, 32]);

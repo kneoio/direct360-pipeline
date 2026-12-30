@@ -23,6 +23,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { FFMPEG, probe, run } from './encoder.js';
+import { CARDS, cardCodecArgs, cardName } from './card.js';
 import {
   chunkMinSeconds,
   containerLimits,
@@ -195,8 +196,8 @@ export function stitchPreset(env = process.env) {
 }
 
 /** Same x264 settings on every chunk, with an IDR on frame 0, so concat -c copy joins them. */
-function stitchVideoArgs({ threads, preset, num, den, frames, filter, src, seek, out }) {
-  return [
+export function stitchVideoArgs({ threads, preset, num, den, frames, filter, src, seek, out, env = process.env }) {
+  const args = [
     '-hide_banner', '-loglevel', 'error', '-y',
     '-threads', String(threads),
     '-filter_threads', String(threads),
@@ -211,6 +212,25 @@ function stitchVideoArgs({ threads, preset, num, den, frames, filter, src, seek,
     '-video_track_timescale', String(num),
     out,
   ];
+  return env.D360_STITCH_CARD ? stitchOnCard(args, cardName({ D360_CARD: env.D360_STITCH_CARD })) : args;
+}
+
+/**
+ * The same chunk with the card decoding both lenses and encoding the sphere (HEVC: H.264 on a card stops at 4096
+ * wide); the faces and the projection stay on the processor. Used by the Helper Agent where gpu-stitch cannot run.
+ */
+function stitchOnCard(args, card) {
+  const drop = new Set(['-crf', '-preset', '-x264-params']);
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    if (drop.has(args[i])) { i += 1; continue; }
+    if (args[i] === '-accurate_seek') out.push('-hwaccel', CARDS[card].hwaccel);
+    if (args[i] === '-filter_complex') { out.push(args[i], args[i + 1].replace(/\[out\]$/, ',scale=out_range=tv,format=nv12[out]')); i += 1; continue; }
+    if (args[i] === '-pix_fmt') { out.push('-pix_fmt', 'nv12'); i += 1; continue; }
+    if (args[i] === '-c:v') { out.push(...cardCodecArgs(card, 'hevc', 24), '-tag:v', 'hvc1', '-g', '9999'); i += 1; continue; }
+    out.push(args[i]);
+  }
+  return out;
 }
 
 /**
@@ -378,7 +398,8 @@ export async function stitchGopro(src, out, { proxyOut = null, onProgress, signa
   const stitchedBytes = lensBytes > 0 ? lensBytes : srcBytes;
   const audioBytes = audio ? (mediaBytes(audio, duration) || Math.ceil((192000 / 8) * duration)) : 0;
   requireFreeDisk(os.tmpdir(), stitchWorkBytes({ stitchedBytes, audioBytes }));
-  log?.(`stitching on the ${stitchEngine() === 'gpu' ? 'graphics card' : 'processor'}`);
+  const card = process.env.D360_STITCH_CARD;
+  log?.(`stitching on the ${stitchEngine() === 'gpu' ? 'graphics card' : card ? `processor, the ${CARDS[card]?.vendor} card decoding and encoding` : 'processor'}`);
   if (stitchEngine() === 'gpu') {
     return stitchGoproGpu(src, out, {
       info: { duration }, front, audio, clipFrames: totalFrames, clipDuration: duration, fps: num / den, proxyOut, onProgress, signal, log,

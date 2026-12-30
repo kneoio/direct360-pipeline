@@ -17,6 +17,7 @@ preview and final renders of an edit list. One copy, run in three places:
 | `worker/gpmf/` | `gpmf2json`, GoPro telemetry reader built from GoPro's gpmf-parser (v2.2.1, MIT or Apache-2.0). |
 | `worker/handler.py`, `worker/Dockerfile` | The RunPod Serverless worker: the Python handler runs `render.js` for each job. |
 | `gpu-stitch/` | The NVIDIA `.360` stitch (NVDEC, CUDA, NVENC), used when a worker has `D360_STITCH_ENGINE=gpu`, and by the Helper Agent on Windows. |
+| `src/card.js`, `worker/cardcheck.js` | The Helper Agent's card (NVIDIA, AMD, Intel): which hardware encoder and whether Vulkan works. |
 | `src/` | The modules: edit list planning and rendering (`edl.js`), camera layouts and proxies (`matrix.js`), formats, flat cameras, stabilization, telemetry, overlays, ffmpeg helpers, versions. |
 | `lib/` | Fonts for the info overlay and the watermark. |
 | `build/GPL-3.0.txt` | Licence text shipped beside a bundled GPL ffmpeg when its build has none. |

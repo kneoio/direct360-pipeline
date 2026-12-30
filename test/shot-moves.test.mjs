@@ -69,7 +69,7 @@ for (const [label, extra] of [['plain', {}], ['in short chunks', { chunkSeconds:
       const pitch = [{ at: 0, level: L('pitch', 30), slope: 0 }, { at: 1 / 3, level: 50, slope: 0 }, { at: 2 / 3, level: 50, slope: 0 }, { at: 1, level: L('pitch', -30), slope: 0 }];
       const roll = [{ at: 0, level: 50, slope: 0 }, { at: 2 / 3, level: 50, slope: 0 }, { at: 1, level: L('roll', 9), slope: 0 }];
       await renderFromEdl(src, out, [{ t: 0, camera: 1, shotMoves: { pitch, roll } }], { yaws: [0, 45], pitches: [0, 0], fovs: [60, 60], format: 'youtube', width: 320, height: 180, includeAudio: false, watermark: false, ...extra });
-      const grey = [...ff(['-i', out, '-vf', 'crop=2:2:160:90,scale=1:1', '-vsync', '0', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'])];
+      const grey = [...ff(['-i', out, '-vf', 'crop=2:2:160:90,scale=1:1', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'])];
       assert.equal(grey.length, 60);
       // 30 degrees is a sixth of the 255 grey levels.
       assert.ok(Math.abs(grey[0] - grey[30] - 42.5) < 5 && Math.abs(grey[30] - grey[59] - 42.5) < 5, `${grey[0]} ${grey[30]} ${grey[59]}`);

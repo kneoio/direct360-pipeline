@@ -5,6 +5,7 @@
 // watermark, blends) stays on the CPU. Needs FFmpeg 9+, which is installed
 // beside the distribution's ffmpeg and used only here.
 import fs from 'node:fs';
+import { CARDS, cardCodecArgs, cardName } from './card.js';
 
 export const gpuFfmpeg = (env = process.env) => env.D360_GPU_FFMPEG || '/opt/ffmpeg9/bin/ffmpeg';
 
@@ -20,7 +21,8 @@ export function nvencCq(env = process.env) {
   return env.D360_NVENC_CQ && Number.isFinite(n) ? n : 21;
 }
 
-const DEVICE = ['-init_hw_device', 'vulkan=vk', '-filter_hw_device', 'vk'];
+/** Vulkan on the card of that maker, when the helper named one (a laptop can have two cards). */
+const device = (env) => ['-init_hw_device', env.D360_CARD ? `vulkan=vk:${CARDS[cardName(env)].vendor}` : 'vulkan=vk', '-filter_hw_device', 'vk'];
 // Pannini has no shader in v360_vulkan: its v360 stays on the CPU.
 const V360 = /(?<![\w])v360(@\w+)?=(input=e:output=(?:flat|fisheye|sg):[^,;[]*)/g;
 const COMMAND = /(?<![\w])v360(@\w+)? (yaw|pitch|roll|h_fov|v_fov) (-?[\d.]+)/g;
@@ -48,22 +50,21 @@ export function vulkanCommands(script) {
   ));
 }
 
-/** The x264 settings of a final chunk replaced by NVENC's. Lossless intermediates are kept as they are. */
-function nvencArgs(args, env) {
+/** The x264 settings of a final chunk replaced by the card's encoder. Lossless intermediates are kept as they are. */
+function finalArgs(args, env) {
   const codec = args.findIndex((a, i) => a === '-c:v' && args[i + 1] === 'libx264');
   if (codec < 0 || args.includes('-qp')) return args;
   const crf = args[args.indexOf('-crf') + 1];
   if (!args.includes('-crf') || Number(crf) === 0) return args;
+  const card = cardName(env);
   const out = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '-crf' || args[i] === '-preset' || args[i] === '-x264-params') { i += 1; continue; }
+    if (args[i] === '-pix_fmt' && i > codec && card !== 'nvenc') { out.push('-pix_fmt', 'nv12'); i += 1; continue; }
     if (i === codec) {
-      out.push(
-        '-c:v', 'h264_nvenc', '-preset', 'p5', '-tune', 'hq', '-profile:v', 'high',
-        '-rc', 'vbr', '-cq', String(nvencCq(env)), '-b:v', '0', '-maxrate', '100M', '-bufsize', '200M',
-        // No B-frames and one keyframe at the start, as the joined chunks expect.
-        '-bf', '0', '-g', '9999', '-forced-idr', '1', '-no-scenecut', '1', '-rc-lookahead', '20',
-      );
+      // One keyframe at the start, as the joined chunks expect.
+      out.push(...cardCodecArgs(card, 'h264', nvencCq(env)), '-profile:v', 'high', '-maxrate', '100M', '-bufsize', '200M', '-g', '9999');
+      if (card === 'nvenc') out.push('-rc-lookahead', '20');
       i += 1;
       continue;
     }
@@ -87,11 +88,11 @@ export function gpuArgs(args, src, { env = process.env } = {}) {
     }
     return next;
   });
-  out = nvencArgs(out, env);
+  out = finalArgs(out, env);
   const input = out.findIndex((a, i) => a === '-i' && out[i + 1] === src);
-  // Without -hwaccel_output_format the frames come back to memory, and a source NVDEC cannot read is decoded on the CPU.
-  if (input >= 0) out.splice(input, 0, '-hwaccel', 'cuda');
-  return swapped ? [...DEVICE, ...out] : out;
+  // Without -hwaccel_output_format the frames come back to memory, and a source the card cannot read is decoded on the CPU.
+  if (input >= 0) out.splice(input, 0, '-hwaccel', CARDS[cardName(env)].hwaccel);
+  return swapped ? [...device(env), ...out] : out;
 }
 
 /** NVENC's H.264 cannot encode a picture wider or taller than this. */
