@@ -1177,6 +1177,7 @@ async function main() {
     expected_chunks = null, expected_frames = null,
     overlay_url = null, metadata = null, ranges = null,
     stitch_engine = null,
+    render_engine = null,
   } = input;
   // The server names the stitch engine per job when it runs a CPU and a GPU
   // endpoint side by side; without it the endpoint's D360_STITCH_ENGINE decides.
@@ -1186,6 +1187,15 @@ async function main() {
   }
   refreshEndpoint = typeof result_url === 'string' && result_url.includes('/runpod/result/')
     ? result_url.replace('/runpod/result/', '/runpod/upload-urls/') : null;
+  // `render_engine: 'gpu'` renders a final on the card (src/gpuRender.js); without it, on the CPU as always.
+  if (render_engine != null && render_engine !== 'cpu' && render_engine !== 'gpu') {
+    throw new Error(`render_engine must be cpu or gpu, got ${JSON.stringify(render_engine)}`);
+  }
+  // See gpu-stitch/nvenc_one_gpu.c. Inherited by every ffmpeg of this job.
+  if (render_engine === 'gpu' && fs.existsSync('/usr/local/lib/libnvenc_one_gpu.so')) {
+    process.env.LD_PRELOAD = '/usr/local/lib/libnvenc_one_gpu.so';
+  }
+
   if (task === 'bench_range') {
     const bench = await benchRange(input);
     console.log(JSON.stringify(bench));
@@ -1349,6 +1359,7 @@ async function main() {
         overlay,
         metadata: partJob ? null : metadata,
         ranges,
+        engine: render_engine,
         log,
         onSegment: (seg, i, n, completed) => {
           const done = completed ?? i + 1;

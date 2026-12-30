@@ -34,9 +34,20 @@ COPY gpu-stitch /src
 RUN nvcc -O3 --std=c++17 --cudart static -arch=compute_75 -code=compute_75 -x cu main.cu -o gpu-stitch -lavformat -lavcodec -lavutil
 RUN gcc -shared -fPIC -O2 -o libnvenc_one_gpu.so nvenc_one_gpu.c -ldl
 
+# FFmpeg 9 for GPU final renders only (src/gpuRender.js needs v360_vulkan, which Debian's ffmpeg lacks).
+# A pinned build: the angle conventions of v360_vulkan could change between versions.
+FROM debian:bookworm-slim AS ffmpeg9
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl -sSfL -o /tmp/ff.tar.xz https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-9.1.tar.xz \
+ && echo '1baa4ab43583a6c9882e7c7e61ed3bf16f8f09254c9a4265d616c30fe1fdf173  /tmp/ff.tar.xz' | sha256sum -c \
+ && mkdir -p /opt/ffmpeg9 \
+ && tar -xf /tmp/ff.tar.xz -C /opt/ffmpeg9 --strip-components=1
+
 FROM node:20-bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg python3 python3-pip ca-certificates aria2 tini \
+ && apt-get install -y --no-install-recommends ffmpeg python3 python3-pip ca-certificates aria2 tini libvulkan1 libgl1 libegl1 \
  && pip3 install --no-cache-dir --break-system-packages 'runpod==1.12.0' \
  && rm -rf /var/lib/apt/lists/*
 # The info overlay needs ffmpeg's `ass` filter (libass). Debian's ffmpeg has it; fail the
@@ -49,6 +60,8 @@ COPY --from=gpmf /src/third_party/gpmf-parser/LICENSE-APACHE /usr/local/share/gp
 COPY --from=gpmf /src/third_party/gpmf-parser/LICENSE.txt /usr/local/share/gpmf-parser/LICENSE.txt
 COPY --from=gpustitch /src/gpu-stitch /usr/local/bin/gpu-stitch
 COPY --from=gpustitch /src/libnvenc_one_gpu.so /usr/local/lib/libnvenc_one_gpu.so
+COPY --from=ffmpeg9 /opt/ffmpeg9/bin/ffmpeg /opt/ffmpeg9/bin/ffmpeg
+RUN /opt/ffmpeg9/bin/ffmpeg -hide_banner -filters 2>/dev/null | grep -q v360_vulkan
 # Asks the NVIDIA runtime for the video decode and encode libraries too.
 ENV NVIDIA_DRIVER_CAPABILITIES=all
 WORKDIR /app
