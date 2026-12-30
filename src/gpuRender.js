@@ -113,7 +113,7 @@ export function gpuEncodeArgs(args, src, cq) {
     if (i === codec) {
       out.push(
         '-c:v', 'h264_nvenc', '-preset', 'p5', '-tune', 'hq', '-profile:v', 'high',
-        '-rc', 'vbr', '-cq', String(cq), '-b:v', '0', '-forced-idr', '1', '-no-scenecut', '1',
+        '-rc', 'vbr', '-cq', String(cq), '-b:v', '0', '-bf', '0', '-forced-idr', '1', '-no-scenecut', '1',
         ...(args.includes('-maxrate') ? [] : ['-maxrate', '200M', '-bufsize', '200M']),
       );
       i += 1;
