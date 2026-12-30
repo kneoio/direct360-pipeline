@@ -9,6 +9,7 @@ import { containerLimits } from './edl.js';
 import { videoTiming, reconnectArgs, variableFrameRate, steadyRate } from './ffmpegTools.js';
 import { FORMATS, getFormat, ROLL_LIMIT, FOV_RANGES, BULGE_SIDES, bulgeOf, hasBulge, clampFov, projectionOf } from './formats.js';
 import { flatProxySize } from './flatCameras.js';
+import { gpuEncodeArgs, gpuFfmpeg, NVENC_H264_MAX_SIDE } from './gpuRender.js';
 
 /** Parse "5x5" / "4x6" into {rows, cols, n}. */
 export function parseGrid(spec) {
@@ -306,7 +307,7 @@ export function proxyVideoArgs(gop, fps) {
  * fraction, audio copied (or encoded to AAC). The editor plays this and draws every camera live from it, so a 360°
  * footage needs no camera grid video.
  */
-export async function buildEquirectProxy(src, proxyOut, { onProgress, signal, log } = {}) {
+export async function buildEquirectProxy(src, proxyOut, { onProgress, signal, log, engine = null } = {}) {
   if (!proxyOut) throw new Error('a 360° proxy needs an output path');
   const info = await probe(src);
   const videoStream = info.streams.find((s) => s.codec_type === 'video');
@@ -331,7 +332,8 @@ export async function buildEquirectProxy(src, proxyOut, { onProgress, signal, lo
   if (audio) args.push(...(audio.codec_name === 'aac' ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '160k']));
   args.push('-movflags', '+faststart', proxyOut);
   const started = Date.now();
-  await run(FFMPEG, args, {
+  const gpu = engine === 'gpu';
+  await run(gpu ? gpuFfmpeg() : FFMPEG, gpu ? gpuEncodeArgs(args, src, 32) : args, {
     signal,
     onProgress: onProgress && timing.duration
       ? (secs) => onProgress(Math.min(1, Math.max(0, secs / timing.duration)))
@@ -352,7 +354,7 @@ export async function buildEquirectProxy(src, proxyOut, { onProgress, signal, lo
  * frames repeated or dropped by their times so sound and picture stay together. The picture is encoded again at high
  * quality; the rotation it is shown at, its sound and its length are kept. Returns `{ num, den }`, the new rate.
  */
-export async function steadyFrameRate(src, out, { onProgress, signal, log } = {}) {
+export async function steadyFrameRate(src, out, { onProgress, signal, log, engine = null } = {}) {
   const info = await probe(src);
   const video = info.streams.find((s) => s.codec_type === 'video');
   if (!video) throw new Error(`${src} has no video stream`);
@@ -376,7 +378,9 @@ export async function steadyFrameRate(src, out, { onProgress, signal, log } = {}
     '-movflags', '+faststart', out,
   );
   const started = Date.now();
-  await run(FFMPEG, args, {
+  // A picture over NVENC's limit (a 5.3K phone video) is encoded on the CPU as before.
+  const gpu = engine === 'gpu' && Math.max(video.width, video.height) <= NVENC_H264_MAX_SIDE;
+  await run(gpu ? gpuFfmpeg() : FFMPEG, gpu ? gpuEncodeArgs(args, src, 19) : args, {
     signal,
     onProgress: onProgress && duration ? (secs) => onProgress(Math.min(1, Math.max(0, secs / duration))) : undefined,
   });
@@ -384,7 +388,7 @@ export async function steadyFrameRate(src, out, { onProgress, signal, log } = {}
   return rate;
 }
 
-export async function buildFlatProxy(src, proxyOut, { onProgress, signal, log } = {}) {
+export async function buildFlatProxy(src, proxyOut, { onProgress, signal, log, engine = null } = {}) {
   if (!proxyOut) throw new Error('a flat proxy needs an output path');
   const info = await probe(src);
   const videoStream = info.streams.find((s) => s.codec_type === 'video');
@@ -415,7 +419,8 @@ export async function buildFlatProxy(src, proxyOut, { onProgress, signal, log } 
   if (audio) args.push(...(audio.codec_name === 'aac' ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '160k']));
   args.push('-movflags', '+faststart', proxyOut);
   const started = Date.now();
-  await run(FFMPEG, args, {
+  const gpu = engine === 'gpu';
+  await run(gpu ? gpuFfmpeg() : FFMPEG, gpu ? gpuEncodeArgs(args, src, 27) : args, {
     signal,
     onProgress: onProgress && timing.duration
       ? (secs) => onProgress(Math.min(1, Math.max(0, secs / timing.duration)))

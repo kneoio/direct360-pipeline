@@ -13,10 +13,12 @@ import json
 import os
 import signal
 import sys
+import threading
 
 _proc = None
 # ffmpeg progress and aria2 lines can exceed the 64 KiB readline default.
 _STDERR_LIMIT = 1024 * 1024
+_PROGRESS_WAIT = 15
 
 
 def _group_alive(pid):
@@ -138,13 +140,34 @@ async def run_grouped(argv, stdin_text, on_stderr_line):
     return proc.returncode, stdout
 
 
+def send_progress(job, payload):
+    # runpod's progress_update posts from a thread it does not hand back. One
+    # still in flight can land after the result and leave the job IN_PROGRESS,
+    # so start the same post on a thread that can be waited for.
+    from runpod.serverless.modules.rp_progress import _thread_target
+    thread = threading.Thread(target=_thread_target, args=(job, payload), daemon=True)
+    thread.start()
+    return thread
+
+
+async def wait_for_progress(threads, timeout):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while any(t.is_alive() for t in threads):
+        if loop.time() >= deadline:
+            print("progress updates still unsent; returning the result", file=sys.stderr, flush=True)
+            return
+        await asyncio.sleep(0.02)
+
+
 async def handler(job):
+    sends = []
+
     def on_line(text):
         line = text.rstrip("\n")
         if line.startswith("PROGRESS "):
             try:
-                import runpod
-                runpod.serverless.progress_update(job, json.loads(line[len("PROGRESS "):]))
+                sends.append(send_progress(job, json.loads(line[len("PROGRESS "):])))
             except Exception as e:
                 print(f"progress_update failed: {e}", file=sys.stderr, flush=True)
         elif line:
@@ -155,6 +178,7 @@ async def handler(job):
         json.dumps(job["input"]),
         on_line,
     )
+    await wait_for_progress(sends, _PROGRESS_WAIT)
     lines = stdout.decode(errors="replace").strip().splitlines()
     if not lines:
         return {"error": f"render.js exited {code} with no output"}

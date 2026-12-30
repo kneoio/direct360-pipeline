@@ -87,6 +87,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { run, runPiped, FFMPEG, probe } from './encoder.js';
+import { gpuArgs, gpuFfmpeg, gpuParallel } from './gpuRender.js';
 import { Worker } from 'node:worker_threads';
 import { parseGrid, gridAims, isRearAim } from './matrix.js';
 import { assertOverlayAvailable, withOverlay, filterPath } from './overlayFilter.js';
@@ -1877,8 +1878,8 @@ async function renderTransition(src, out, {
 }
 
 /** Runs an ffmpeg: its args, or a transition's two ffmpegs joined through a drawing step (`{ piped }`, runPiped). */
-function runFfmpeg(args, options = {}) {
-  return args.piped ? runPiped(FFMPEG, args.piped, options) : run(FFMPEG, args, options);
+function runFfmpeg(args, options = {}, bin = FFMPEG) {
+  return args.piped ? runPiped(bin, args.piped, options) : run(bin, args, options);
 }
 
 /**
@@ -2041,6 +2042,7 @@ export async function renderFromEdl(src, out, edl, {
   overlay = null,
   metadata = null,
   ranges = null,
+  engine = null,
 } = {}) {
   // A requested overlay is never dropped: without libass the render fails.
   const burnOverlay = !preview && overlay?.assFile ? overlay : null;
@@ -2056,6 +2058,8 @@ export async function renderFromEdl(src, out, edl, {
   const applyWatermark = preview ? false : watermark === true;
   if (mode !== null && mode !== '360' && mode !== 'flat') throw new Error(`unknown render mode "${mode}"`);
   const flat = mode === 'flat';
+  // `engine: 'gpu'` is for 360° finals: previews and flat videos render as always.
+  const gpu = engine === 'gpu' && !preview && !flat;
   const view = flat
     ? { cameras: [0], pitches: [0], rolls: [0], fovs: [fov], projections: ['flat'], bulges: [bulgeOf(null)] }
     : resolveView({ grid, format, yaws, pitches, rolls, fovs, projections, bulges, pitch, fov });
@@ -2089,7 +2093,7 @@ export async function renderFromEdl(src, out, edl, {
     width: Math.round(width * Math.sqrt(drawn)),
     height: Math.round(height * Math.sqrt(drawn)),
     pixFmt,
-    maxParallel: parallel,
+    maxParallel: gpu ? Math.min(parallel || gpuParallel(), gpuParallel()) : parallel,
     sourcePixels: Number(videoStream.width) * Number(videoStream.height),
   });
   const frameRanges = keptFrameRanges(ranges, num / (den || 1), totalFrames);
@@ -2359,7 +2363,11 @@ export async function renderFromEdl(src, out, edl, {
           if (flat && (args.piped || args.some((arg) => String(arg).includes('v360')))) {
             throw new Error('flat render must not use v360');
           }
-          return runFfmpeg(args, { signal: pass.signal });
+          if (!gpu) return runFfmpeg(args, { signal: pass.signal });
+          const onGpu = args.piped
+            ? { piped: { ...args.piped, decode: gpuArgs(args.piped.decode, src), encode: gpuArgs(args.piped.encode, src) } }
+            : gpuArgs(args, src);
+          return runFfmpeg(onGpu, { signal: pass.signal }, gpuFfmpeg());
         },
       }),
       runOne: async ({ item, index, slots, limiter }) => {
