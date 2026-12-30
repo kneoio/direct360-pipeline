@@ -5,10 +5,18 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <unistd.h>
+#ifdef _WIN32
+#define D360_POPEN(cmd) _popen(cmd, "rb")
+#define D360_PCLOSE _pclose
+#else
+#define D360_POPEN(cmd) popen(cmd, "r")
+#define D360_PCLOSE pclose
+#endif
 
 struct Entry {
   float x, y;  // read position in the lens, in pixels
@@ -34,22 +42,28 @@ inline Profile profileFor(int w, int h) {
 
 // Runs one coordinate ramp through v360 and returns the mapped values.
 inline std::vector<uint16_t> v360Ramp(const std::vector<uint16_t> &ramp, int w, int h, int ow, int oh, const char *interp) {
-  char in[] = "/tmp/d360rampXXXXXX";
-  int fd = mkstemp(in);
-  if (fd < 0) throw std::runtime_error("cannot make a temp file");
-  if (write(fd, ramp.data(), ramp.size() * 2) != (ssize_t)(ramp.size() * 2)) throw std::runtime_error("cannot write the ramp");
-  close(fd);
-  char cmd[600];
-  snprintf(cmd, sizeof cmd,
-           "ffmpeg -hide_banner -loglevel error -f rawvideo -pix_fmt gray16le -s %dx%d -i %s "
-           "-vf v360=input=eac:output=equirect:interp=%s:w=%d:h=%d:yaw=0:pitch=0:roll=0 -f rawvideo -pix_fmt gray16le -",
-           w, h, in, interp, ow, oh);
-  FILE *p = popen(cmd, "r");
+  std::random_device rd;
+  const std::filesystem::path file = std::filesystem::temp_directory_path() / ("d360ramp" + std::to_string(rd()) + std::to_string(rd()));
+  const std::string in = file.string();
+  FILE *f = fopen(in.c_str(), "wb");
+  if (!f) throw std::runtime_error("cannot make a temp file");
+  const size_t wrote = fwrite(ramp.data(), 2, ramp.size(), f);
+  if (fclose(f) != 0 || wrote != ramp.size()) throw std::runtime_error("cannot write the ramp");
+  const char *env = getenv("D360_FFMPEG");
+  const std::string ffmpeg = env && *env ? env : "ffmpeg";
+  std::string cmd = "\"" + ffmpeg + "\" -hide_banner -loglevel error -f rawvideo -pix_fmt gray16le -s " +
+                    std::to_string(w) + "x" + std::to_string(h) + " -i \"" + in + "\" -vf v360=input=eac:output=equirect:interp=" +
+                    interp + ":w=" + std::to_string(ow) + ":h=" + std::to_string(oh) +
+                    ":yaw=0:pitch=0:roll=0 -f rawvideo -pix_fmt gray16le -";
+#ifdef _WIN32
+  cmd = "\"" + cmd + "\"";  // cmd.exe strips one pair of quotes around the whole line
+#endif
+  FILE *p = D360_POPEN(cmd.c_str());
   if (!p) throw std::runtime_error("cannot start ffmpeg");
   std::vector<uint16_t> out((size_t)ow * oh);
   size_t got = fread(out.data(), 2, out.size(), p);
-  pclose(p);
-  unlink(in);
+  D360_PCLOSE(p);
+  std::filesystem::remove(file);
   if (got != out.size()) throw std::runtime_error("v360 returned a short map");
   return out;
 }

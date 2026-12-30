@@ -1,11 +1,18 @@
 // GoPro MAX `.360` to equirectangular HEVC, all on an NVIDIA GPU: NVDEC decodes both lenses,
-// a CUDA kernel blends and projects them, NVENC encodes. Frames stay in GPU memory.
+// a CUDA kernel blends and projects them, // NVENC encodes. Frames stay in GPU memory. Builds on Linux and Windows.
 //
 //   gpu-stitch input.360 output.mp4 [seconds] [cq] [proxy.mp4]
+//   gpu-stitch --version     exit 0 only when this computer's card can run it
 #include <cuda_runtime.h>
 #include <deque>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <sys/resource.h>
+#include <unistd.h>
+#endif
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include "lut.h"
 
@@ -198,7 +205,34 @@ static Entry *uploadLut(const std::vector<Entry> &lut) {
   return dev;
 }
 
-int main(int argc, char **argv) try {
+// Loads the kernels' minimum card (compute 7.5), the decoder's device and both encoders at the sizes a job uses.
+static void checkCard() {
+  CUDA(cudaSetDevice(0));
+  cudaDeviceProp prop{};
+  CUDA(cudaGetDeviceProperties(&prop, 0));
+  if (prop.major * 10 + prop.minor < 75) throw std::runtime_error(std::string(prop.name) + " is older than GTX 16 / RTX 20");
+  void *mem = nullptr;
+  CUDA(cudaMalloc(&mem, 1));
+  CUDA(cudaFree(mem));
+  AVBufferRef *device = nullptr;
+  CHECK(av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, USE_CURRENT_CONTEXT));
+  const AVRational rate{30, 1};
+  struct { const char *name; int w, h; } encoders[] = {{"hevc_nvenc", 5760, 2880}, {"h264_nvenc", PROXY_W, PROXY_H}};
+  for (auto &e : encoders) {
+    const AVCodec *codec = avcodec_find_encoder_by_name(e.name);
+    if (!codec) throw std::runtime_error(std::string("this ffmpeg has no ") + e.name);
+    Output o = makeOutput(device, e.name, "check.mp4", e.w, e.h, rate);
+    CHECK(avcodec_open2(o.enc, codec, nullptr));
+  }
+  printf("%s\n", prop.name);
+}
+
+static int stitch(int argc, char **argv) try {
+  if (argc == 2 && std::string(argv[1]) == "--version") {
+    checkCard();
+    fflush(stdout);
+    _exit(0);
+  }
   if (argc < 3) {
     fprintf(stderr, "usage: gpu-stitch input.360 output.mp4 [seconds] [cq] [proxy.mp4]\n");
     return 1;
@@ -346,10 +380,12 @@ int main(int argc, char **argv) try {
   if (proxyOut) finish(proxy);
 
   double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  printf("frames %ld  wall %.1fs  %.1f fps\n", n, wall, n / wall);
+#ifndef _WIN32
   rusage ru{};
   getrusage(RUSAGE_SELF, &ru);
-  double cpu = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6 + ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6;
-  printf("frames %ld  wall %.1fs  %.1f fps  cpu %.0fs\n", n, wall, n / wall, cpu);
+  printf("cpu %.0fs\n", ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6 + ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6);
+#endif
   fflush(stdout);
   // A normal return hangs in the CUDA and NVENC teardown, and the file is already closed.
   _exit(0);
@@ -357,4 +393,22 @@ int main(int argc, char **argv) try {
   fprintf(stderr, "gpu-stitch: %s\n", e.what());
   fflush(stdout);
   _exit(1);
+  return 1;
 }
+
+#ifdef _WIN32
+// libav wants UTF-8 paths; argv would be in the system's code page.
+int wmain(int argc, wchar_t **wargv) {
+  std::vector<std::string> args;
+  for (int i = 0; i < argc; i++) {
+    const auto u8 = std::filesystem::path(wargv[i]).u8string();
+    args.emplace_back(u8.begin(), u8.end());
+  }
+  std::vector<char *> argv;
+  for (auto &a : args) argv.push_back(a.data());
+  argv.push_back(nullptr);
+  return stitch(argc, argv.data());
+}
+#else
+int main(int argc, char **argv) { return stitch(argc, argv); }
+#endif

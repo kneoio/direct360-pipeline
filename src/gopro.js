@@ -378,6 +378,7 @@ export async function stitchGopro(src, out, { proxyOut = null, onProgress, signa
   const stitchedBytes = lensBytes > 0 ? lensBytes : srcBytes;
   const audioBytes = audio ? (mediaBytes(audio, duration) || Math.ceil((192000 / 8) * duration)) : 0;
   requireFreeDisk(os.tmpdir(), stitchWorkBytes({ stitchedBytes, audioBytes }));
+  log?.(`stitching on the ${stitchEngine() === 'gpu' ? 'graphics card' : 'processor'}`);
   if (stitchEngine() === 'gpu') {
     return stitchGoproGpu(src, out, {
       info: { duration }, front, audio, clipFrames: totalFrames, clipDuration: duration, fps: num / den, proxyOut, onProgress, signal, log,

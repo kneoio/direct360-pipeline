@@ -1241,15 +1241,19 @@ async function main() {
       const telemetryOut = await uploadTelemetry(src, telemetry_put, orientation_put);
       let media = src;
       let sourceUploaded = null;
+      const proxyFile = path.join(dir, 'proxy.mp4');
+      let stitchedProxy = false;
       if (task === 'stitch_proxy') {
         media = path.join(dir, 'equirect.mp4');
         const stitchRun = await stats.timed('stitch', () => stitchGopro(src, media, {
+          proxyOut: proxyFile,
           onProgress: (frac) => report({ phase: 'stitch', progress: Math.round(frac * 100) }),
           log,
         }));
         stats.add('audio', stitchRun?.audioMs);
         stats.add('concat', stitchRun?.concatMs);
         stats.ffmpeg(stitchRun?.peak);
+        stitchedProxy = Boolean(stitchRun?.proxy);
         log('GoPro .360 stitched to equirectangular');
         if (source_upload) sourceUploaded = await stats.timed('upload', () => uploadParts(media, source_upload, 'stitched source', { cache: true }));
       } else if (source_upload) {
@@ -1263,13 +1267,15 @@ async function main() {
         stats.ffmpeg(1);
         sourceUploaded = await stats.timed('upload', () => uploadParts(media, source_upload, 'steady source', { cache: true }));
       }
-      const proxyFile = path.join(dir, 'proxy.mp4');
-      const buildProxy = mode === '360' ? buildEquirectProxy : buildFlatProxy;
-      await stats.timed('proxy', () => buildProxy(media, proxyFile, {
-        log,
-        onProgress: (frac) => report({ phase: 'proxy', progress: Math.round(frac * 100) }),
-      }));
-      stats.ffmpeg(1);
+      // The GPU stitch has written the proxy already.
+      if (!stitchedProxy) {
+        const buildProxy = mode === '360' ? buildEquirectProxy : buildFlatProxy;
+        await stats.timed('proxy', () => buildProxy(media, proxyFile, {
+          log,
+          onProgress: (frac) => report({ phase: 'proxy', progress: Math.round(frac * 100) }),
+        }));
+        stats.ffmpeg(1);
+      }
       log(`preview proxy ${fs.statSync(proxyFile).size} bytes`);
       const proxyUploaded = await stats.timed('upload', () => uploadParts(proxyFile, proxy_upload, 'preview proxy', { cache: true }));
       // The stitched master is in the cloud now: the handed-over .360 is not needed again.
