@@ -93,3 +93,36 @@ export function gpuArgs(args, src, { env = process.env } = {}) {
   if (input >= 0) out.splice(input, 0, '-hwaccel', 'cuda');
   return swapped ? [...DEVICE, ...out] : out;
 }
+
+/** NVENC's H.264 cannot encode a picture wider or taller than this. */
+export const NVENC_H264_MAX_SIDE = 4096;
+
+/**
+ * An upload-preparation command (preview proxy, steady frame rate) for the
+ * card: the source decoded by NVDEC and encoded by NVENC at constant quality
+ * `cq`, with the command's own rate cap, keyframe spacing and frame rate kept.
+ * The scaling stays on the CPU.
+ */
+export function gpuEncodeArgs(args, src, cq) {
+  const codec = args.findIndex((a, i) => a === '-c:v' && args[i + 1] === 'libx264');
+  if (codec < 0) throw new Error('no libx264 encode to move to the card');
+  const x264Only = new Set(['-preset', '-crf', '-x264-params', '-sc_threshold', '-keyint_min']);
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    if (x264Only.has(args[i])) { i += 1; continue; }
+    if (i === codec) {
+      out.push(
+        '-c:v', 'h264_nvenc', '-preset', 'p5', '-tune', 'hq', '-profile:v', 'high',
+        '-rc', 'vbr', '-cq', String(cq), '-b:v', '0', '-forced-idr', '1', '-no-scenecut', '1',
+        ...(args.includes('-maxrate') ? [] : ['-maxrate', '200M', '-bufsize', '200M']),
+      );
+      i += 1;
+      continue;
+    }
+    out.push(args[i]);
+  }
+  const input = out.findIndex((a, i) => a === '-i' && out[i + 1] === src);
+  if (input < 0) throw new Error(`no -i ${src} in the command`);
+  out.splice(input, 0, '-hwaccel', 'cuda');
+  return out;
+}

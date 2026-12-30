@@ -1267,6 +1267,7 @@ async function main() {
         // once, and that steady video replaces the source in object storage, so every later job reads a steady one.
         media = path.join(dir, 'steady.mp4');
         await stats.timed('steady', () => steadyFrameRate(src, media, {
+          engine: render_engine,
           onProgress: (frac) => report({ phase: 'steady', progress: Math.round(frac * 100) }),
           log,
         }));
@@ -1276,6 +1277,7 @@ async function main() {
       const proxyFile = path.join(dir, 'proxy.mp4');
       const buildProxy = mode === '360' ? buildEquirectProxy : buildFlatProxy;
       await stats.timed('proxy', () => buildProxy(media, proxyFile, {
+        engine: render_engine,
         log,
         onProgress: (frac) => report({ phase: 'proxy', progress: Math.round(frac * 100) }),
       }));
