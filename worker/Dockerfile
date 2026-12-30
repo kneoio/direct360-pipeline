@@ -36,12 +36,15 @@ RUN gcc -shared -fPIC -O2 -o libnvenc_one_gpu.so nvenc_one_gpu.c -ldl
 
 # FFmpeg 9 for GPU final renders only (src/gpuRender.js needs v360_vulkan, which Debian's ffmpeg lacks).
 # A pinned build: the angle conventions of v360_vulkan could change between versions.
+# Test NVENC on a RunPod GPU before moving it: a newer build can need a newer driver than the workers have
+# (the August to November 2026 ones need 610+). This is a daily build, deleted after about 14 days: move to a
+# month-end one (kept about two years) once tested.
 FROM debian:bookworm-slim AS ffmpeg9
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
  && rm -rf /var/lib/apt/lists/*
-RUN curl -sSfL -o /tmp/ff.tar.xz https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-9.1.tar.xz \
- && echo '1baa4ab43583a6c9882e7c7e61ed3bf16f8f09254c9a4265d616c30fe1fdf173  /tmp/ff.tar.xz' | sha256sum -c \
+RUN curl -sSfL --http1.1 --retry 5 --retry-all-errors -o /tmp/ff.tar.xz https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-29-12-42/ffmpeg-n9.1-69-g8cae55430e-linux64-gpl-9.1.tar.xz \
+ && echo 'ad0c9e2a015ce1643316ed990c4cf0dc1218ef2b5608047697c0fee842bc3f7c  /tmp/ff.tar.xz' | sha256sum -c \
  && mkdir -p /opt/ffmpeg9 \
  && tar -xf /tmp/ff.tar.xz -C /opt/ffmpeg9 --strip-components=1
 
