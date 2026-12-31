@@ -11,7 +11,7 @@ const TOKEN = 'a'.repeat(64);
 
 async function withReceiver(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'd360-recv-'));
-  const receiver = createReceiver({ dir, pairing: () => ({ server: SERVER, token: TOKEN }), probe: async (file) => ({ format: { duration: '12.5' }, file }) });
+  const receiver = createReceiver({ dir, pairing: () => ({ server: SERVER, tokens: ['b'.repeat(64), TOKEN] }), probe: async (file) => ({ format: { duration: '12.5' }, file }) });
   await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${receiver.address().port}`;
   try {
@@ -90,9 +90,11 @@ test('the pairing is read from the agent file; without one nothing is taken', ()
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'd360-pair-'));
   try {
     const file = path.join(dir, '.direct360-agent.json');
-    assert.deepEqual(readPairing(file), { server: 'https://direct360.app/api', token: '' });
+    assert.deepEqual(readPairing(file), { server: 'https://direct360.app/api', tokens: [] });
     fs.writeFileSync(file, JSON.stringify({ server: 'http://x/api', token: 'abc', web: '' }));
-    assert.deepEqual(readPairing(file), { server: 'http://x/api', token: 'abc' });
+    assert.deepEqual(readPairing(file), { server: 'http://x/api', tokens: ['abc'] });
+    fs.writeFileSync(file, JSON.stringify({ server: 'http://y/api', accounts: [{ server: 'http://x/api', token: 'a1' }, { server: 'http://x/api', token: 'a2' }] }));
+    assert.deepEqual(readPairing(file), { server: 'http://x/api', tokens: ['a1', 'a2'] });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

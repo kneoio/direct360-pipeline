@@ -22,13 +22,16 @@ export const RECEIVE_PORT = 47360;
 export const KEEP_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_SERVER = 'https://direct360.app/api';
 
-/** The agent's pairing file → {server, token}; no token while it is not connected. */
+/** The agent's pairing file → {server, tokens}: one token per connected user; none while nobody is connected. */
 export function readPairing(file) {
   try {
-    const { server, token } = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return { server: typeof server === 'string' && server ? server : DEFAULT_SERVER, token: typeof token === 'string' ? token : '' };
+    const { server, token, accounts } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const tokens = [token, ...(Array.isArray(accounts) ? accounts.map((a) => a?.token) : [])].filter((t) => typeof t === 'string' && t);
+    const first = Array.isArray(accounts) && accounts[0]?.server;
+    const used = first || server;
+    return { server: typeof used === 'string' && used ? used : DEFAULT_SERVER, tokens };
   } catch {
-    return { server: DEFAULT_SERVER, token: '' };
+    return { server: DEFAULT_SERVER, tokens: [] };
   }
 }
 
@@ -57,10 +60,10 @@ export function sweepOld(dir, keepMs = KEEP_MS, now = Date.now()) {
   }
 }
 
-/** `pairing()` gives the agent's current {server, token}. */
+/** `pairing()` gives the agent's current {server, tokens}. */
 export function createReceiver({ dir, pairing, probe = probeHeader, log = () => {} }) {
   return http.createServer(async (req, res) => {
-    const { server, token } = pairing();
+    const { server, tokens } = pairing();
     const origin = req.headers.origin;
     const allowed = originAllowed(origin, server);
     const cors = allowed ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' } : {};
@@ -92,7 +95,7 @@ export function createReceiver({ dir, pairing, probe = probeHeader, log = () => 
       return;
     }
     const id = String(req.headers['x-direct360-upload'] ?? '');
-    if (!token || !UPLOAD_ID.test(id) || !ticketOk(token, id, req.headers['x-direct360-ticket'])) {
+    if (!UPLOAD_ID.test(id) || !tokens.some((token) => ticketOk(token, id, req.headers['x-direct360-ticket']))) {
       req.resume();
       send(403, { error: 'this upload is not for this helper' });
       return;
